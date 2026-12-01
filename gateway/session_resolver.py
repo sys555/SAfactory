@@ -147,6 +147,8 @@ class SessionResolver:
                 "max_steps": self.cfg.max_steps,
                 "llm_step_count": binding.llm_step_count,
                 "llm_step_count_by_model": dict(binding.llm_step_count_by_model),
+                "tool_step_count_by_model": dict(binding.tool_step_count_by_model),
+                "step_count_mode": self.cfg.step_count_mode,
                 "truncated": binding.truncated,
                 "truncate_reason": binding.truncate_reason,
                 "stop_response_sent": binding.stop_response_sent,

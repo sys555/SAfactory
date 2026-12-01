@@ -1,0 +1,129 @@
+agents:
+  patcheval_cve_2021_21384: &id001
+    container:
+      workdir: /work
+      runner_entrypoint:
+        source: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env/patcheval/sandbox_runner.py
+        target: /work/safactory/sandbox_runner.py
+        command: /opt/harbor-env/bin/python /work/safactory/sandbox_runner.py
+      env:
+        PYTHONDONTWRITEBYTECODE: '1'
+        PATCHEVAL_OFFICIAL_ROOT: /opt/patcheval
+        NO_PROXY: host.docker.internal,localhost,127.0.0.1,::1
+        no_proxy: host.docker.internal,localhost,127.0.0.1,::1
+        PATCHEVAL_PI_TOOL_LIMIT: '100'
+        PATCHEVAL_PI_MODEL: model
+        PATCHEVAL_PI_GATEWAY_BASE_URL: http://s-20261110152952-mqpjz.ailab-evobox.pjh-service.org.cn/v1/sessions
+        PATCHEVAL_PI_CONTEXT_LIMIT: '131072'
+        PATCHEVAL_PI_OUTPUT_LIMIT: '32768'
+        PYTHONPATH: /work/safactory
+        SAFACTORY_DOCKER_STORAGE_DRIVER: vfs
+        PATCHEVAL_PI_RUNTIME_ROOT: /sandbox-data/results/patcheval/pi-runtime.tar.gz
+        SAFACTORY_RUNTIME_IMAGE_CACHE_DIR: /sandbox-data/results/patcheval-image-cache
+    sandbox:
+      command_port: 44772
+      idle_entrypoint:
+      - tail
+      - -f
+      - /dev/null
+      resource:
+        cpu: '2'
+        memory: 4Gi
+      extensions:
+        runtimeClassName: sysbox-runc
+        fuse: 'true'
+      lifecycle_minutes: 120
+      cleanup_on_finish: true
+      embedded_files:
+      - source: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env/patcheval/sandbox_runner.py
+        target: /work/safactory/sandbox_runner.py
+      - source: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env/patcheval/pi_runner.py
+        target: /work/safactory/pi_runner.py
+      - source: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env/patcheval/opencode_runner.py
+        target: /work/safactory/opencode_runner.py
+      - source: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env/patcheval/opencode_proxy_agent.py
+        target: /work/safactory/opencode_proxy_agent.py
+      - source: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env/harbor/runner.py
+        target: /work/safactory/harbor_runner.py
+      - source: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env/harbor/bundle_materializer.py
+        target: /work/safactory/bundle_materializer.py
+      - source: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env/tmax/image_archive_loader.py
+        target: /work/safactory/image_archive_loader.py
+      - source: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env/patcheval/PatchEval/patcheval/evaluation/run_evaluation.py
+        target: /work/safactory/patcheval_official_evaluation.py
+  patcheval_cve_2018_20834: *id001
+  patcheval_cve_2021_33420: *id001
+  patcheval_cve_2020_7764: *id001
+  patcheval_cve_2017_1001004: *id001
+  patcheval_cve_2017_1000189: *id001
+  patcheval_cve_2017_1001003: *id001
+  patcheval_cve_2016_1000232: *id001
+  patcheval_cve_2021_21321: *id001
+  patcheval_cve_2020_17479: *id001
+  patcheval_cve_2019_10792: *id001
+  patcheval_cve_2019_10795: *id001
+  patcheval_cve_2021_32796: *id001
+  patcheval_cve_2020_26226: *id001
+  patcheval_cve_2020_26237: *id001
+  patcheval_cve_2022_37109: *id001
+  patcheval_cve_2020_28360: *id001
+  patcheval_cve_2017_16100: *id001
+  patcheval_cve_2021_23384: *id001
+  patcheval_cve_2024_53900: *id001
+  patcheval_cve_2022_35949: *id001
+  patcheval_cve_2022_0691: *id001
+  patcheval_cve_2019_10787: *id001
+  patcheval_cve_2020_7687: *id001
+  patcheval_cve_2018_16482: *id001
+  patcheval_cve_2021_23363: *id001
+  patcheval_cve_2019_10788: *id001
+  patcheval_cve_2020_7675: *id001
+  patcheval_cve_2019_15597: *id001
+  patcheval_cve_2020_7627: *id001
+  patcheval_cve_2020_7631: *id001
+  patcheval_cve_2020_7795: *id001
+  patcheval_cve_2018_3772: *id001
+  patcheval_cve_2020_7640: *id001
+  patcheval_cve_2017_16198: *id001
+  patcheval_cve_2020_7674: *id001
+  patcheval_cve_2021_23376: *id001
+  patcheval_cve_2020_28494: *id001
+  patcheval_cve_2020_7613: *id001
+  patcheval_cve_2020_28437: *id001
+  patcheval_cve_2017_16083: *id001
+  patcheval_cve_2016_10548: *id001
+  patcheval_cve_2018_3733: *id001
+  patcheval_cve_2020_7781: *id001
+  patcheval_cve_2020_15084: *id001
+  patcheval_cve_2022_2421: *id001
+  patcheval_cve_2022_29822: *id001
+  patcheval_cve_2023_28155: *id001
+  patcheval_cve_2022_2900: *id001
+  patcheval_cve_2018_3778: *id001
+  patcheval_cve_2022_0686: *id001
+  patcheval_cve_2024_30260: *id001
+  patcheval_cve_2025_23221: *id001
+  patcheval_cve_2022_0512: *id001
+  patcheval_cve_2022_0639: *id001
+  patcheval_cve_2021_23387: *id001
+  patcheval_cve_2018_3734: *id001
+  patcheval_cve_2020_8132: *id001
+  patcheval_cve_2018_3785: *id001
+  patcheval_cve_2017_16042: *id001
+  patcheval_cve_2022_24794: *id001
+  patcheval_cve_2022_0436: *id001
+  patcheval_cve_2021_32803: *id001
+  patcheval_cve_2022_0235: *id001
+  patcheval_cve_2024_29041: *id001
+  patcheval_cve_2021_3664: *id001
+  patcheval_cve_2022_0155: *id001
+  patcheval_cve_2021_46561: *id001
+  patcheval_cve_2022_0722: *id001
+  patcheval_cve_2020_7649: *id001
+  patcheval_cve_2020_26299: *id001
+  patcheval_cve_2021_37712: *id001
+  patcheval_cve_2021_37713: *id001
+  patcheval_cve_2021_32804: *id001
+  patcheval_cve_2017_16025: *id001
+  patcheval_cve_2021_41246: *id001
+  patcheval_cve_2015_3295: *id001

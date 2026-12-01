@@ -26,7 +26,10 @@ def _patched_create_placement_group(num_gpus):
     """Replacement that uses SPREAD in colocate, PACK in non-colocate."""
     import os
     import ray
-    from ray.util.placement_group import placement_group, PlacementGroupSchedulingStrategy
+    from ray.util.placement_group import placement_group
+    # PlacementGroupSchedulingStrategy lives in ray.util.scheduling_strategies
+    # (note the plural) in this Ray version.
+    from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
     # In non-colocate mode, use PACK so training and rollout bundles
     # are separated onto different nodes (training fills nodes 1-4,
@@ -62,7 +65,9 @@ def _patched_create_placement_group(num_gpus):
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
 
     def sort_key(info):
-        return (info[1], info[2])
+        # gpu_id may be int or str (or None) depending on ray version; coerce
+        # to str to avoid "TypeError: '<' not supported between int and str".
+        return (str(info[1]), str(info[2]))
 
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]

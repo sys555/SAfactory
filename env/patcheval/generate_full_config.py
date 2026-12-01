@@ -35,7 +35,7 @@ OFFICIAL_DATASET = (
     / "input.json"
 )
 SETTINGS = ("s1.1", "s1.2", "s1.3", "s1.4")
-BASELINES = ("llm", "claudecode", "openhands")
+BASELINES = ("llm", "claudecode", "openhands", "opencode", "pi")
 AGENT_EXPERIMENTS = ("exp1",)
 TEMPLATE_DIR = OFFICIAL_DATASET.parent.parent / "exp_llm" / "prompt_templates"
 SETTING_TEMPLATES = {
@@ -47,6 +47,35 @@ SETTING_TEMPLATES = {
 DEFAULT_OFFICIAL_RUNTIME = Path(
     "/mnt/shared-storage-user/evobox-share/leishanzhe/dataset/patcheval-runtime"
 )
+
+
+def _build_embedded_files(runner_path: Path, baseline: str) -> list[dict[str, str]]:
+    """Build the embedded_files list for the RJob pod.
+
+    Pi reuses the existing PatchEval repository and result helpers; OpenCode
+    and Pi therefore also need their helper modules placed in /tmp.
+    """
+    files = [
+        {
+            "source": str(runner_path),
+            "target": "/tmp/safactory-patcheval-runner.py",
+        }
+    ]
+    if baseline in {"opencode", "pi"}:
+        proxy_agent_path = runner_path.parent / "opencode_proxy_agent.py"
+        if proxy_agent_path.is_file():
+            files.append({
+                "source": str(proxy_agent_path),
+                "target": "/tmp/opencode_proxy_agent.py",
+            })
+        if baseline == "pi":
+            opencode_runner_path = runner_path.parent / "opencode_runner.py"
+            if opencode_runner_path.is_file():
+                files.append({
+                    "source": str(opencode_runner_path),
+                    "target": "/tmp/opencode_runner.py",
+                })
+    return files
 
 
 def parse_args() -> argparse.Namespace:
@@ -76,11 +105,13 @@ def parse_args() -> argparse.Namespace:
     # --- RJob mode ---
     parser.add_argument(
         "--mode",
-        choices=["docker", "rjob"],
+        choices=["docker", "rjob", "sandbox"],
         default="docker",
         help="docker: CVE containers on one Docker host. rjob: each episode "
         "submitted as a cluster RJob pod pulling images from the registry.",
     )
+    parser.add_argument("--sandbox-pi-runtime-root", default="/sandbox-data/results/patcheval/pi-runtime.tar.gz")
+    parser.add_argument("--sandbox-image-cache-dir", default="/sandbox-data/results/patcheval-image-cache")
     parser.add_argument(
         "--rjob-name-prefix",
         default="patcheval",
@@ -108,6 +139,31 @@ def parse_args() -> argparse.Namespace:
         default="/mnt/shared-storage-user/evobox-share/leishanzhe/openhands-install/openhands",
         help="Pre-downloaded openhands binary on shared storage; embedded into "
         "the RJob pod so the curl installer (flaky from pods) is skipped.",
+    )
+    parser.add_argument(
+        "--rjob-opencode-bin",
+        default="/mnt/shared-storage-user/leishanzhe/opencode-install/opencode",
+        help="Pre-downloaded opencode binary on shared storage; embedded into "
+        "the RJob pod so the npm/curl installer (flaky from pods) is skipped.",
+    )
+    parser.add_argument(
+        "--rjob-pi-runtime-root",
+        default="",
+        help="Shared Pi/Node runtime directory accessible inside RJob pods.",
+    )
+    parser.add_argument(
+        "--opencode-context-limit",
+        type=int,
+        default=131072,
+        help="opencode model context limit (tokens). Written as limit.context in "
+        "the opencode config (SaFactory_0911 style). Default 131072.",
+    )
+    parser.add_argument(
+        "--opencode-output-limit",
+        type=int,
+        default=32768,
+        help="opencode model output limit (tokens). Written as limit.output in "
+        "the opencode config (SaFactory_0911 style). Default 32768.",
     )
     parser.add_argument(
         "--rjob-results-root",
@@ -225,12 +281,14 @@ def write_configs(
     claude_model: str,
     claude_max_thinking_tokens: int,
     openhands_install_timeout_s: float,
-        mode: str = "docker",
-        rjob_name_prefix: str = "patcheval",
-        rjob_registry: str = "registry.h.pjlab.org.cn",
-        rjob_registry_ns: str = "ailab-evobox-evobox_proxy",
-        rjob_repo: str = "patcheval",
-        rjob_openhands_bin: str = "",
+    mode: str = "docker",
+    rjob_name_prefix: str = "patcheval",
+    rjob_registry: str = "registry.h.pjlab.org.cn",
+    rjob_registry_ns: str = "ailab-evobox-evobox_proxy",
+    rjob_repo: str = "patcheval",
+    rjob_openhands_bin: str = "",
+    rjob_opencode_bin: str = "",
+    rjob_pi_runtime_root: str = "",
     rjob_results_root: str = "",
     rjob_no_proxy: str = "localhost,127.0.0.1,::1,10.0.0.0/8,100.96.0.0/12,.pjlab.org.cn",
     rjob_mount_config: list[str] | None = None,
@@ -238,7 +296,17 @@ def write_configs(
     rjob_memory_mb: int = 5120,
     rjob_custom_resources: list[str] | None = None,
     rjob_gateway_base_url: str = "",
+    opencode_context_limit: int = 131072,
+    opencode_output_limit: int = 32768,
+    sandbox_pi_runtime_root: str = "/sandbox-data/results/patcheval/pi-runtime.tar.gz",
+    sandbox_image_cache_dir: str = "/sandbox-data/results/patcheval-image-cache",
 ) -> None:
+    if baseline == "pi" and mode not in {"rjob", "sandbox"}:
+        raise ValueError("The pi baseline requires --mode rjob or sandbox")
+    if mode == "sandbox" and baseline != "pi":
+        raise ValueError("Sandbox currently supports only the pi baseline")
+    if baseline == "pi" and mode == "rjob" and not rjob_pi_runtime_root:
+        raise ValueError("--rjob-pi-runtime-root is required for the pi baseline")
     output_dir.mkdir(parents=True, exist_ok=True)
     dataset_dir = output_dir / "datasets"
     dataset_dir.mkdir(parents=True, exist_ok=True)
@@ -251,6 +319,8 @@ def write_configs(
     runner_name = {
         "claudecode": "claudecode_runner.py",
         "openhands": "openhands_runner.py",
+        "opencode": "opencode_runner.py",
+        "pi": "pi_runner.py",
     }.get(baseline, "runner.py")
     runner_path = Path(__file__).resolve().with_name(runner_name)
     container_env = {
@@ -289,6 +359,35 @@ def write_configs(
                 "PATCHEVAL_OPENHANDS_GATEWAY_BASE_URL": claude_gateway_base_url,
             }
         )
+    elif baseline == "opencode":
+        if not claude_gateway_base_url:
+            raise ValueError("--claude-gateway-base-url is required for the OpenCode baseline")
+        if not claude_model:
+            raise ValueError("--claude-model is required for the OpenCode baseline")
+        container_env.update(
+            {
+                "PATCHEVAL_OPENCODE_TOOL_LIMIT": str(agent_tool_limit),
+                "PATCHEVAL_OPENCODE_INSTALL_TIMEOUT_S": str(claude_install_timeout_s),
+                "PATCHEVAL_OPENCODE_MODEL": claude_model,
+                "PATCHEVAL_OPENCODE_GATEWAY_BASE_URL": claude_gateway_base_url,
+                "PATCHEVAL_OPENCODE_CONTEXT_LIMIT": str(opencode_context_limit),
+                "PATCHEVAL_OPENCODE_OUTPUT_LIMIT": str(opencode_output_limit),
+            }
+        )
+    elif baseline == "pi":
+        if not claude_gateway_base_url:
+            raise ValueError("--claude-gateway-base-url is required for the pi baseline")
+        if not claude_model:
+            raise ValueError("--claude-model is required for the pi baseline")
+        container_env.update(
+            {
+                "PATCHEVAL_PI_TOOL_LIMIT": str(agent_tool_limit),
+                "PATCHEVAL_PI_MODEL": claude_model,
+                "PATCHEVAL_PI_GATEWAY_BASE_URL": claude_gateway_base_url,
+                "PATCHEVAL_PI_CONTEXT_LIMIT": str(opencode_context_limit),
+                "PATCHEVAL_PI_OUTPUT_LIMIT": str(opencode_output_limit),
+            }
+        )
     if http_proxy:
         container_env.update(
             {
@@ -300,7 +399,34 @@ def write_configs(
         )
 
     common_agent: dict[str, Any]
-    if mode == "rjob":
+    if mode == "sandbox":
+        root = Path(__file__).resolve().parents[2]
+        files = {
+            "sandbox_runner.py": root / "env/patcheval/sandbox_runner.py",
+            "pi_runner.py": root / "env/patcheval/pi_runner.py",
+            "opencode_runner.py": root / "env/patcheval/opencode_runner.py",
+            "opencode_proxy_agent.py": root / "env/patcheval/opencode_proxy_agent.py",
+            "harbor_runner.py": root / "env/harbor/runner.py",
+            "bundle_materializer.py": root / "env/harbor/bundle_materializer.py",
+            "image_archive_loader.py": root / "env/tmax/image_archive_loader.py",
+            "patcheval_official_evaluation.py": root / "env/patcheval/PatchEval/patcheval/evaluation/run_evaluation.py",
+        }
+        common_agent = {
+            "container": {"workdir": "/work", "runner_entrypoint": {
+                "source": str(root / "env/patcheval/sandbox_runner.py"),
+                "target": "/work/safactory/sandbox_runner.py",
+                "command": "/opt/harbor-env/bin/python /work/safactory/sandbox_runner.py"},
+                "env": {**container_env, "PYTHONPATH": "/work/safactory",
+                        "SAFACTORY_DOCKER_STORAGE_DRIVER": "vfs",
+                        "PATCHEVAL_PI_RUNTIME_ROOT": sandbox_pi_runtime_root,
+                        "SAFACTORY_RUNTIME_IMAGE_CACHE_DIR": sandbox_image_cache_dir}},
+            "sandbox": {"command_port": 44772, "idle_entrypoint": ["tail", "-f", "/dev/null"],
+                "resource": {"cpu": "2", "memory": "4Gi"},
+                "extensions": {"runtimeClassName": "sysbox-runc", "fuse": "true"},
+                "lifecycle_minutes": 120, "cleanup_on_finish": True,
+                "embedded_files": [{"source": str(source), "target": f"/work/safactory/{name}"}
+                                   for name, source in files.items()]}}
+    elif mode == "rjob":
         # RJob pods cannot reach the k8s-internal docker proxy, and the
         # docker-only host.docker.internal / pod IP are not meaningful from a
         # cluster pod. Proxy clearing + rjob no_proxy apply to ALL baselines.
@@ -337,14 +463,27 @@ def write_configs(
             # by the launcher). Write it uncommented only if explicitly provided.
             if rjob_gateway_base_url:
                 rjob_container_env["PATCHEVAL_OPENHANDS_GATEWAY_BASE_URL"] = rjob_gateway_base_url
+        elif baseline == "opencode":
+            # OpenCode runs directly in the env container (no DinD sandbox), so
+            # it only needs a pre-downloaded binary on shared storage to skip the
+            # flaky npm/curl installer from pods. No DOCKER_HOST needed.
+            rjob_container_env["PATCHEVAL_OPENCODE_BIN"] = rjob_opencode_bin
+            if rjob_gateway_base_url:
+                rjob_container_env["PATCHEVAL_OPENCODE_GATEWAY_BASE_URL"] = rjob_gateway_base_url
+        elif baseline == "pi":
+            # Pi is a Node CLI. The runtime is mounted read-only into each
+            # episode so the CVE image does not need npm/network access.
+            rjob_container_env["PATCHEVAL_PI_RUNTIME_ROOT"] = rjob_pi_runtime_root
+            if rjob_gateway_base_url:
+                rjob_container_env["PATCHEVAL_PI_GATEWAY_BASE_URL"] = rjob_gateway_base_url
 
         rjob_block: dict[str, Any] = {
             "name_prefix": rjob_name_prefix,
             "private_machine": "group",
             "image_pull_policy": "IfNotPresent",
             "no_packaging": True,
-            "cleanup_on_finish": False,
-            "keep_failed_jobs": True,
+            "cleanup_on_finish": True,
+            "keep_failed_jobs": False,
             # NOTE: do NOT set preemptible: false — the rjob SDK stringifies the
             # Python bool to "False", which the cluster admission webhook
             # rejects. Omitting the key uses the SDK default (preemptible).
@@ -356,12 +495,7 @@ def write_configs(
                 "custom_resources": list(rjob_custom_resources or []),
             },
             "mount_config": list(rjob_mount_config or []),
-            "embedded_files": [
-                {
-                    "source": str(runner_path),
-                    "target": "/tmp/safactory-patcheval-runner.py",
-                }
-            ],
+            "embedded_files": _build_embedded_files(runner_path, baseline),
         }
         common_agent = {
             "container": {
@@ -422,10 +556,17 @@ def write_configs(
             "work_dir": str(record["work_dir"]),
             "official_record": official_record,
         }
-        if baseline in {"claudecode", "openhands"}:
+        if mode == "sandbox":
+            task["sandbox_image"] = f"{rjob_registry}/{rjob_registry_ns}/{rjob_repo}:{cve_id.lower()}-latest"
+        if baseline in {"claudecode", "openhands", "opencode", "pi"}:
             task.update(
                 {
-                    "agent_framework": "claude-code" if baseline == "claudecode" else "openhands",
+                    "agent_framework": {
+                        "claudecode": "claude-code",
+                        "openhands": "openhands",
+                        "opencode": "opencode",
+                        "pi": "pi",
+                    }[baseline],
                     "agent_experiment": agent_experiment,
                     "problem_statement": str(record["problem_statement"]),
                 }
@@ -444,6 +585,8 @@ def write_configs(
             "patcheval_no_proxy": no_proxy,
             "patcheval_shared_tmp": shared_tmp,
         }
+        if mode == "sandbox":
+            env_params["patcheval_runtime"] = "sandbox"
         if mode == "rjob":
             # RJob pods cannot reach the k8s-internal docker proxy, and the
             # docker-only host.docker.internal / pod IP are not meaningful
@@ -466,6 +609,8 @@ def write_configs(
                     # mode loads from the local tar archive.
                     f"{rjob_registry}/{rjob_registry_ns}/{rjob_repo}:{cve_id.lower()}-latest"
                     if mode == "rjob"
+                    else "registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.23.0"
+                    if mode == "sandbox"
                     else image
                 ),
                 "env_num": 1,
@@ -490,8 +635,9 @@ def write_configs(
         suffix = "" if len(missing_archives) <= 10 else f"\n  ... and {len(missing_archives) - 10} more"
         raise FileNotFoundError(f"Missing {len(missing_archives)} image archive(s):\n{sample}{suffix}")
 
-    config_name = "patcheval_config.rjob.yaml" if mode == "rjob" else "patcheval_config.yaml"
-    start_name = "patcheval_start.rjob.yaml" if mode == "rjob" else "patcheval_start.yaml"
+    suffix = f".{mode}" if mode in {"rjob", "sandbox"} else ""
+    config_name = f"patcheval_config{suffix}.yaml"
+    start_name = f"patcheval_start{suffix}.yaml"
     with (output_dir / config_name).open("w", encoding="utf-8") as handle:
         yaml.safe_dump({"environments": environments}, handle, sort_keys=False, allow_unicode=True)
     with (output_dir / start_name).open("w", encoding="utf-8") as handle:
@@ -512,7 +658,7 @@ def main() -> None:
         raise SystemExit("--openhands-install-timeout-s must be positive")
     if args.baseline == "llm":
         default_dataset = DEFAULT_LLM_DATASET
-    elif args.baseline == "claudecode":
+    elif args.baseline in ("claudecode", "opencode", "pi"):
         default_dataset = DEFAULT_CLAUDECODE_DATASET
     else:
         default_dataset = DEFAULT_OPENHANDS_DATASET
@@ -574,6 +720,8 @@ def main() -> None:
         rjob_registry_ns=str(args.rjob_registry_ns),
         rjob_repo=str(args.rjob_repo),
         rjob_openhands_bin=str(args.rjob_openhands_bin),
+        rjob_opencode_bin=str(args.rjob_opencode_bin),
+        rjob_pi_runtime_root=str(args.rjob_pi_runtime_root),
         rjob_results_root=str(args.rjob_results_root).strip(),
         rjob_no_proxy=str(args.rjob_no_proxy).strip(),
         rjob_mount_config=list(args.rjob_mount_config or []),
@@ -581,6 +729,10 @@ def main() -> None:
         rjob_memory_mb=int(args.rjob_memory_mb),
         rjob_custom_resources=list(args.rjob_custom_resources or []),
         rjob_gateway_base_url=str(args.rjob_gateway_base_url).strip(),
+        opencode_context_limit=int(args.opencode_context_limit),
+        opencode_output_limit=int(args.opencode_output_limit),
+        sandbox_pi_runtime_root=str(args.sandbox_pi_runtime_root),
+        sandbox_image_cache_dir=str(args.sandbox_image_cache_dir),
     )
     print(
         f"Generated PatchEval {args.baseline} ({args.mode}) configuration "

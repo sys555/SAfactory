@@ -36,6 +36,12 @@ from chat_template_adapter import create_adapter
 from opd.teacher_log_probs import attach_teacher_log_probs
 
 from timing_log import emit as _timing_emit, now_s as _timing_now
+from rollout_ids import group_ids_from_metadata
+from rollout_lifecycle import (
+    RolloutProducerWatchdog,
+    colocate_enabled,
+    restart_launcher_each_step,
+)
 
 __all__ = ["generate_rollout"]
 
@@ -62,6 +68,84 @@ _LLM_PROXY_STARTED = False
 _TRAININFO_EXECUTOR: Optional[ThreadPoolExecutor] = None
 
 _llm_proxy_port = int(get_env("LLM_PROXY_PORT"))
+
+
+def _stop_rollout_http_timeout_s() -> float:
+    configured = os.environ.get("AIEVOBOX_STOP_ROLLOUT_HTTP_TIMEOUT_S")
+    if configured:
+        try:
+            return max(1.0, float(configured))
+        except ValueError:
+            logger.warning(
+                "Invalid AIEVOBOX_STOP_ROLLOUT_HTTP_TIMEOUT_S=%r; "
+                "deriving timeout from launcher grace period",
+                configured,
+            )
+    try:
+        launcher_timeout = float(
+            os.environ.get("AIEVOBOX_LAUNCHER_STOP_TIMEOUT_S", "120") or 120
+        )
+    except ValueError:
+        launcher_timeout = 120.0
+    return max(15.0, launcher_timeout + 15.0)
+
+
+def _positive_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return float(default)
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %.1f", name, raw, default)
+        return float(default)
+
+
+def _nonnegative_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return int(default)
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %d", name, raw, default)
+        return int(default)
+
+
+def _rollout_producer_health(api_base_url: str) -> tuple[bool, str | None]:
+    response = requests.get(f"{api_base_url}/health", timeout=10)
+    response.raise_for_status()
+    payload = response.json()
+    return (
+        bool(payload.get("aievobox_running")),
+        str(payload.get("activity_marker") or "").strip() or None,
+    )
+
+
+async def _restart_rollout_producer(
+    api_base_url: str,
+    args,
+    data_buffer,
+    *,
+    reason: str,
+) -> None:
+    if reason != "producer_exit":
+        try:
+            response = await asyncio.to_thread(
+                requests.post,
+                f"{api_base_url}/stop_rollout",
+                timeout=_stop_rollout_http_timeout_s(),
+            )
+            response.raise_for_status()
+        except Exception:
+            logger.warning(
+                "Failed to stop stalled rollout producer before restart",
+                exc_info=True,
+            )
+
+    metadata = data_buffer.get_metadata()
+    await asyncio.to_thread(start_rollout, api_base_url, args, metadata)
+    logger.warning("Rollout producer restarted: reason=%s", reason)
 
 
 def _resolve_traininfo_workers() -> int:
@@ -168,23 +252,30 @@ def write_debug_to_file(
 
     debug_file = os.path.join(debug_dir, f"train_{rollout_id}.log")
     with open(debug_file, "a+", encoding="utf-8") as f:
-        f.write(json.dumps({
-            "messages": oai_messages_parsed,
-            "debug_segments": debug_segments,
-            "index": record["instance_id"],
-            "prompt": record["uid"],
-            "tokens": token_ids,
-            "response_length": response_length,
-            "reward": record["reward"],
-            "status": (
-                "completed"
-                if "finish_reason" not in record["extra_info"]
-                or record["extra_info"]["finish_reason"] != "length"
-                else "truncated"
-            ),
-            "loss_mask": loss_mask,
-            "metadata": record["extra_info"],
-        }, ensure_ascii=False) + "\n")
+        f.write(
+            json.dumps(
+                {
+                    "messages": oai_messages_parsed,
+                    "debug_segments": debug_segments,
+                    "index": record["instance_id"],
+                    "prompt": record["uid"],
+                    "tokens": token_ids,
+                    "response_length": response_length,
+                    "reward": record["reward"],
+                    "status": (
+                        "completed"
+                        if "finish_reason" not in record["extra_info"]
+                        or record["extra_info"]["finish_reason"] != "length"
+                        else "truncated"
+                    ),
+                    "loss_mask": loss_mask,
+                    "metadata": record["extra_info"],
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+
 
 def _init_llm_proxy_server(args):
     """Initialize tokenizer, processor, TrajectoryMaskBuilder, and start the
@@ -201,13 +292,17 @@ def _init_llm_proxy_server(args):
 
     # 1. Tokenizer
     if TOKENIZER is None:
-        TOKENIZER = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+        TOKENIZER = AutoTokenizer.from_pretrained(
+            args.hf_checkpoint, trust_remote_code=True
+        )
 
     # 2. Processor (optional, VLM only)
     processor = None
     try:
         proc = AutoProcessor.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        if isinstance(proc, PreTrainedTokenizerBase) or not isinstance(proc, ProcessorMixin):
+        if isinstance(proc, PreTrainedTokenizerBase) or not isinstance(
+            proc, ProcessorMixin
+        ):
             proc = None
         processor = proc
     except Exception:
@@ -218,7 +313,9 @@ def _init_llm_proxy_server(args):
     _chat_adapter = create_adapter(adapter_type, TOKENIZER, processor)
 
     # 4. TrajectoryMaskBuilder (uses the adapter for message rendering)
-    TRAJECTORY_MASK_BUILDER = TrajectoryMaskBuilder(TOKENIZER, processor, adapter=_chat_adapter)
+    TRAJECTORY_MASK_BUILDER = TrajectoryMaskBuilder(
+        TOKENIZER, processor, adapter=_chat_adapter
+    )
 
     # 5. Wire into llm_proxy module STATE (shared in-process)
     state = _llm_proxy_module.STATE
@@ -231,6 +328,7 @@ def _init_llm_proxy_server(args):
     state.remote_engine_url = remote_engine_url
     max_length_str = os.environ.get("LLM_MAX_LENGTH")
     state.max_length = int(max_length_str) if max_length_str else None
+    state.max_response_length = int(args.rollout_max_response_len)
     state.temperature = float(os.environ.get("LLM_TEMPERATURE", "1.0"))
     state.top_p = float(os.environ.get("LLM_TOP_P", "1.0"))
 
@@ -282,7 +380,9 @@ def build_loss_mask_from_response_mask(
 
     # 验证长度一致性
     if len(tokens) != len(response_mask):
-        raise ValueError(f"Tokens and response_mask have different lengths: {len(tokens)} != {len(response_mask)}")
+        raise ValueError(
+            f"Tokens and response_mask have different lengths: {len(tokens)} != {len(response_mask)}"
+        )
 
     # 找到第一个生成 token 的位置（mask=1）
     try:
@@ -310,10 +410,14 @@ def _get_record_training_info(record: Dict[str, Any]) -> Dict[str, Any]:
     # re-normalizing here, _message_matches compares dict-arguments vs
     # JSON-string-arguments (and "" vs None content) -> matched=0 for every
     # session -> 0 trainable groups -> no training -> weight_version stuck at 1.
-    oai_messages = _llm_proxy_module.STATE.chat_template_adapter.normalize_messages(oai_messages)
-    tokens, response_mask, _image_data, messages_str, mm_train_inputs = TRAJECTORY_MASK_BUILDER.get_training_info(
-        session_id,
-        oai_messages,
+    oai_messages = _llm_proxy_module.STATE.chat_template_adapter.normalize_messages(
+        oai_messages
+    )
+    tokens, response_mask, _image_data, messages_str, mm_train_inputs = (
+        TRAJECTORY_MASK_BUILDER.get_training_info(
+            session_id,
+            oai_messages,
+        )
     )
     return {
         "tokens": tokens,
@@ -347,22 +451,29 @@ def group_by_instance_id(results: List[Dict]) -> List[List[Dict]]:
     return list(groups.values())
 
 
-async def get_rollout_data(api_base_url: str) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    start_time = time.time()
+async def get_rollout_data(
+    api_base_url: str,
+) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    poll_timeout_s = _positive_float_env("AIEVOBOX_ROLLOUT_POLL_TIMEOUT_S", 30.0)
+    deadline = time.monotonic() + poll_timeout_s
     async with aiohttp.ClientSession() as session:
         while True:
             async with session.post(
-                f"{api_base_url}/get_rollout_data", json={}, timeout=aiohttp.ClientTimeout(total=120)
+                f"{api_base_url}/get_rollout_data",
+                json={},
+                timeout=aiohttp.ClientTimeout(total=min(30.0, poll_timeout_s)),
             ) as response:
                 response.raise_for_status()
                 resp_json = await response.json()
                 if resp_json["success"]:
                     break
-            await asyncio.sleep(3)
-            if time.time() - start_time > 30:
-                print("rollout data is not ready, have been waiting for 30 seconds")
-                # Reset start_time to continue waiting or handle timeout differently
-                start_time = time.time()  # Or raise an exception, or return empty list
+            if time.monotonic() >= deadline:
+                logger.info(
+                    "Rollout data is not ready after %.1fs; returning to watchdog",
+                    poll_timeout_s,
+                )
+                return [], {}
+            await asyncio.sleep(min(3.0, max(0.0, deadline - time.monotonic())))
 
         data = resp_json["data"]
         meta_info = {}
@@ -385,8 +496,11 @@ async def get_rollout_data(api_base_url: str) -> tuple[List[Dict[str, Any]], Dic
 def start_rollout(api_base_url: str, args, metadata):
     url = f"{api_base_url}/start_rollout"
     print(f"metadata: {metadata}")
-    finished_groups_instance_id_list = [item for sublist in metadata.values() for item in sublist]
-    restart_training = os.environ.get("SLIME_ROLLBUF_RESTART_TRAINING", "True").strip().lower() == "true"
+    finished_groups_instance_id_list = group_ids_from_metadata(metadata)
+    restart_training = (
+        os.environ.get("SLIME_ROLLBUF_RESTART_TRAINING", "True").strip().lower()
+        == "true"
+    )
     payload = {
         "num_process": str(getattr(args, "rollout_num_process", 100)),
         "num_epoch": str(args.num_epoch or 3),
@@ -406,7 +520,12 @@ def start_rollout(api_base_url: str, args, metadata):
     }
     print("start rollout with payload: ", payload)
 
-    while True:
+    control_timeout_s = _positive_float_env(
+        "AIEVOBOX_ROLLOUT_CONTROL_TIMEOUT_S", 120.0
+    )
+    deadline = time.monotonic() + control_timeout_s
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
         try:
             resp = requests.post(url, json=payload, timeout=10)
             resp.raise_for_status()
@@ -414,7 +533,12 @@ def start_rollout(api_base_url: str, args, metadata):
             print(f"[start_rollout] Success: {data}")
             return data
         except Exception as e:
+            last_error = e
             print(f"[start_rollout] Failed to send rollout config: {e}")
+            time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+    raise RuntimeError(
+        f"Failed to start rollout producer within {control_timeout_s:.0f}s: {last_error}"
+    )
 
 
 def filter_by_weight_version(data_buffer, current_version: int, off_by_n: int = 0):
@@ -462,22 +586,35 @@ def filter_by_weight_version(data_buffer, current_version: int, off_by_n: int = 
     if filtered_samples:
         data_buffer.add_samples(filtered_samples)
 
-async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation: bool = False) -> Dict[str, Any]:
+
+async def generate_rollout_async(
+    args, rollout_id: int, data_buffer, evaluation: bool = False
+) -> Dict[str, Any]:
     if evaluation:
         raise NotImplementedError("Evaluation rollout is not implemented")
 
     metrics = MetricsRecorder()
+    collection_started = _timing_now()
     print("rollout_id: ", rollout_id)
     current_version = rollout_id + 1
 
     # 根据weight_version过滤已完成的数据
     off_by_n = int(get_env("RL_OFF_BY_N"))
-    dapo_filter_enabled = os.environ.get("DAPO_filter", "true").strip().lower() in ("1", "true", "yes", "on")
-    filter_by_weight_version(data_buffer, current_version=current_version, off_by_n=off_by_n)
+    dapo_filter_enabled = os.environ.get("DAPO_filter", "true").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    filter_by_weight_version(
+        data_buffer, current_version=current_version, off_by_n=off_by_n
+    )
     buffer_length = data_buffer.get_buffer_length()
     needed_groups = max(0, args.rollout_batch_size - buffer_length)
     data_number_to_fetch = needed_groups * args.n_samples_per_prompt
-    print(f"INFO: buffer length: {buffer_length}, data_number_to_fetch: {data_number_to_fetch}")
+    print(
+        f"INFO: buffer length: {buffer_length}, data_number_to_fetch: {data_number_to_fetch}"
+    )
     if needed_groups <= 0:
         print(
             f"❕buffer length: {data_buffer.get_buffer_length()}, buffer has enough data, return {args.rollout_batch_size} prompts"
@@ -491,16 +628,59 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                         "The rollout buffer is likely underfilled."
                     )
                 metrics.record("used/reward", float(sample.reward), AggType.MEAN)
-                metrics.record("used/response_length", float(sample.response_length), AggType.MEAN)
+                metrics.record(
+                    "used/response_length", float(sample.response_length), AggType.MEAN
+                )
                 meta = getattr(sample, "metadata", {}) or {}
-                metrics.record("used/weight_version", float(meta.get("weight_version", 0)), AggType.MEAN)
-        metrics.record("used/count", float(sum(len(g) for g in final_return_results)), AggType.SUM)
+                metrics.record(
+                    "used/weight_version",
+                    float(meta.get("weight_version", 0)),
+                    AggType.MEAN,
+                )
+        metrics.record(
+            "used/count", float(sum(len(g) for g in final_return_results)), AggType.SUM
+        )
         metrics.push(step=rollout_id)
         return final_return_results
     base_url = args.rollout_buffer_url
     tokenizer = TOKENIZER
     retry_times = 0
-    all_meta_info = []
+    finished_groups_instance_id_list = []
+    watchdog_enabled = os.environ.get(
+        "AIEVOBOX_ROLLOUT_WATCHDOG_ENABLED", "true"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    now = time.monotonic()
+    watchdog = (
+        RolloutProducerWatchdog(
+            started_at=now,
+            no_progress_timeout_s=_positive_float_env(
+                "AIEVOBOX_ROLLOUT_NO_PROGRESS_TIMEOUT_S", 1800.0
+            ),
+            hard_timeout_s=_positive_float_env(
+                "AIEVOBOX_ROLLOUT_HARD_TIMEOUT_S", 5400.0
+            ),
+            max_restarts=_nonnegative_int_env(
+                "AIEVOBOX_ROLLOUT_MAX_PRODUCER_RESTARTS", 2
+            ),
+            progress_count=buffer_length,
+        )
+        if watchdog_enabled
+        else None
+    )
+    health_interval_s = _positive_float_env(
+        "AIEVOBOX_ROLLOUT_HEALTH_INTERVAL_S", 30.0
+    )
+    fetch_interval_s = _positive_float_env(
+        "AIEVOBOX_ROLLOUT_FETCH_INTERVAL_S", 5.0
+    )
+    # /start_rollout returns after spawning a launcher thread, before the child
+    # process is necessarily visible in /health. Give initial startup one poll
+    # interval so the watchdog cannot race that handoff.
+    next_health_check_at = now + health_interval_s
+    if watchdog is None:
+        logger.warning(
+            "Rollout watchdog is disabled; waiting indefinitely for enough trainable groups"
+        )
 
     if args.fetch_trajectory_retry_times == -1:
         print(
@@ -509,29 +689,105 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
 
     # 持续获取数据，直到 buffer 中有足够的可训练 groups
     while data_buffer.get_buffer_length() < args.rollout_batch_size and (
-        args.fetch_trajectory_retry_times == -1 or retry_times < args.fetch_trajectory_retry_times
+        args.fetch_trajectory_retry_times == -1
+        or retry_times < args.fetch_trajectory_retry_times
     ):
+        if watchdog is not None:
+            now = time.monotonic()
+            watchdog.observe(data_buffer.get_buffer_length(), now=now)
+            producer_running = True
+            if now >= next_health_check_at:
+                try:
+                    producer_running, activity_marker = await asyncio.to_thread(
+                        _rollout_producer_health, base_url
+                    )
+                    watchdog.observe_activity(activity_marker, now=now)
+                except Exception:
+                    # A transient health request failure should not tear down active
+                    # sandboxes. The no-progress deadline still provides recovery.
+                    logger.warning("Rollout producer health check failed", exc_info=True)
+                next_health_check_at = now + health_interval_s
+
+            action = watchdog.action(now=now, producer_running=producer_running)
+            if action == "hard_timeout":
+                raise RuntimeError(
+                    "Rollout exceeded hard timeout before enough trainable groups "
+                    f"were collected: buffered={data_buffer.get_buffer_length()}/"
+                    f"{args.rollout_batch_size}, restarts={watchdog.restart_count}"
+                )
+            if action in {"producer_exit", "no_progress"}:
+                if not watchdog.record_restart(now=now):
+                    raise RuntimeError(
+                        "Rollout producer recovery budget exhausted: "
+                        f"reason={action}, buffered={data_buffer.get_buffer_length()}/"
+                        f"{args.rollout_batch_size}, restarts={watchdog.restart_count}"
+                    )
+                logger.warning(
+                    "Recovering rollout producer: reason=%s buffered=%d/%d restart=%d/%d",
+                    action,
+                    data_buffer.get_buffer_length(),
+                    args.rollout_batch_size,
+                    watchdog.restart_count,
+                    watchdog.max_restarts,
+                )
+                await _restart_rollout_producer(
+                    base_url,
+                    args,
+                    data_buffer,
+                    reason=action,
+                )
+                next_health_check_at = time.monotonic() + health_interval_s
+                continue
+
         retry_times += 1
+        batch_id = None
+        batch_added = False
         try:
             remaining_groups = args.rollout_batch_size - data_buffer.get_buffer_length()
-            fetch_sample_count = remaining_groups * args.n_samples_per_prompt
-            print(f"need sample count: fetch_sample_count: {fetch_sample_count}")
-            raw_results = []
-
-            while len(raw_results) < fetch_sample_count:
-                await asyncio.sleep(5)
-                data, meta_info = await get_rollout_data(api_base_url=base_url)
-                raw_results.extend(data)
-                if meta_info:
-                    all_meta_info.append(meta_info)
-                print(f"get rollout data with length: {len(raw_results)}")
+            print(f"need trainable groups: {remaining_groups}")
+            await asyncio.sleep(fetch_interval_s)
+            raw_results, meta_info = await get_rollout_data(api_base_url=base_url)
+            batch_id = meta_info.get("batch_id") if meta_info else None
+            print(
+                "get rollout batch: "
+                f"batch_id={batch_id}, samples={len(raw_results)}"
+            )
 
             # 从 extra_info 中获取 weight_version，记录 fetched metrics
             for record in raw_results:
                 extra_info = record.get("extra_info") or {}
                 record["weight_version"] = extra_info.get("weight_version", 0)
-                metrics.record("fetched/reward", float(record.get("reward", 0)), AggType.MEAN)
-                metrics.record("fetched/weight_version", float(record["weight_version"]), AggType.MEAN)
+                completed_at = extra_info.get("timestamp")
+                try:
+                    ingest_lag_s = max(0.0, time.time() - float(completed_at))
+                except (TypeError, ValueError):
+                    ingest_lag_s = None
+                _timing_emit(
+                    "rollout_candidate_fetched",
+                    rollout_id=rollout_id,
+                    batch_id=batch_id,
+                    uid=record.get("uid"),
+                    instance_id=record.get("instance_id"),
+                    session_id=extra_info.get("session_id"),
+                    group_id=extra_info.get("group_id"),
+                    reward=record.get("reward"),
+                    weight_version=record["weight_version"],
+                    completed_at=completed_at,
+                    ingest_lag_s=round(ingest_lag_s, 3)
+                    if ingest_lag_s is not None
+                    else None,
+                    steps=extra_info.get("steps"),
+                    truncated=bool(extra_info.get("truncated")),
+                    finish_reason=extra_info.get("finish_reason"),
+                )
+                metrics.record(
+                    "fetched/reward", float(record.get("reward", 0)), AggType.MEAN
+                )
+                metrics.record(
+                    "fetched/weight_version",
+                    float(record["weight_version"]),
+                    AggType.MEAN,
+                )
             metrics.record("fetched/count", float(len(raw_results)), AggType.SUM)
 
             # 按 instance_id 分组
@@ -547,7 +803,10 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                         f"current_version={current_version}"
                     )
                     continue
-                if all(current_version - record.get("weight_version", 0) <= off_by_n for record in group):
+                if all(
+                    current_version - record.get("weight_version", 0) <= off_by_n
+                    for record in group
+                ):
                     valid_groups.append(group)
                 else:
                     # 记录被过滤的 group 信息
@@ -562,7 +821,9 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
             sample_results = []
             touched_session_ids = set()
             try:
-                flat_records = [record for group_record in valid_groups for record in group_record]
+                flat_records = [
+                    record for group_record in valid_groups for record in group_record
+                ]
                 for record in flat_records:
                     session_id = record["extra_info"].get("session_id", "")
                     if session_id:
@@ -571,7 +832,12 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                 loop = asyncio.get_running_loop()
                 traininfo_executor = _get_traininfo_executor()
                 training_info_results = await asyncio.gather(
-                    *(loop.run_in_executor(traininfo_executor, _get_record_training_info, record) for record in flat_records),
+                    *(
+                        loop.run_in_executor(
+                            traininfo_executor, _get_record_training_info, record
+                        )
+                        for record in flat_records
+                    ),
                     return_exceptions=True,
                 )
 
@@ -579,10 +845,14 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                 for group_record in valid_groups:
                     group_results = []
                     drop_group = False
-                    group_training_infos = training_info_results[result_offset:result_offset + len(group_record)]
+                    group_training_infos = training_info_results[
+                        result_offset : result_offset + len(group_record)
+                    ]
                     result_offset += len(group_record)
 
-                    for record, training_info in zip(group_record, group_training_infos):
+                    for record, training_info in zip(
+                        group_record, group_training_infos
+                    ):
                         oai_messages = record["messages"]
                         session_id = record["extra_info"].get("session_id", "")
                         group_id = record["extra_info"].get("group_id", "")
@@ -592,7 +862,11 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                                 record.get("instance_id"),
                                 session_id,
                                 group_id,
-                                exc_info=(type(training_info), training_info, training_info.__traceback__),
+                                exc_info=(
+                                    type(training_info),
+                                    training_info,
+                                    training_info.__traceback__,
+                                ),
                             )
                             drop_group = True
                             break
@@ -613,15 +887,29 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                                 # A stored trajectory that no longer matches what was
                                 # generated starves training while every row still looks
                                 # healthy in the database. Keep it on the dashboard.
-                                metrics.record("dropped/unmatched_trajectory", 1.0, AggType.SUM)
+                                metrics.record(
+                                    "dropped/unmatched_trajectory", 1.0, AggType.SUM
+                                )
                                 drop_group = True
                                 break
                             if max_length is not None and len(tokens) > max_length:
                                 tokens = tokens[:max_length]
                                 response_mask = response_mask[:max_length]
 
-                            token_ids, loss_mask, response_length = build_loss_mask_from_response_mask(tokens, response_mask)
-                            write_debug_to_file(tokenizer, rollout_id, record, oai_messages, token_ids, loss_mask, response_length)
+                            token_ids, loss_mask, response_length = (
+                                build_loss_mask_from_response_mask(
+                                    tokens, response_mask
+                                )
+                            )
+                            write_debug_to_file(
+                                tokenizer,
+                                rollout_id,
+                                record,
+                                oai_messages,
+                                token_ids,
+                                loss_mask,
+                                response_length,
+                            )
 
                             metadata = dict(record["extra_info"])
                             sample = Sample(
@@ -640,6 +928,22 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                                 metadata=metadata,
                             )
 
+                            _timing_emit(
+                                "rollout_candidate_assembled",
+                                rollout_id=rollout_id,
+                                batch_id=batch_id,
+                                uid=record.get("uid"),
+                                instance_id=record.get("instance_id"),
+                                session_id=session_id,
+                                group_id=group_id,
+                                reward=record.get("reward"),
+                                weight_version=metadata.get("weight_version"),
+                                total_tokens=len(token_ids),
+                                response_tokens=response_length,
+                                truncated=bool(metadata.get("truncated")),
+                                finish_reason=metadata.get("finish_reason"),
+                            )
+
                             if mm_train_inputs is not None:
                                 sample.multimodal_train_inputs = mm_train_inputs
 
@@ -654,7 +958,6 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                             drop_group = True
                             break
 
-
                     if drop_group:
                         continue
                     sample_results.append(group_results)
@@ -663,19 +966,35 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                     for session_id in touched_session_ids:
                         TRAJECTORY_MASK_BUILDER.clear_session(session_id)
             data_buffer.add_samples(sample_results)
+            if watchdog is not None:
+                watchdog.observe(
+                    data_buffer.get_buffer_length(), now=time.monotonic()
+                )
+            batch_added = True
+            if meta_info:
+                finished_groups_instance_id_list.extend(
+                    meta_info.get("finished_groups", [])
+                )
+            if batch_id:
+                response = requests.post(
+                    f"{base_url}/ack_rollout_data",
+                    json={"batch_id": batch_id},
+                    timeout=30,
+                )
+                response.raise_for_status()
             print(
                 "✅ Trainable groups added this round: "
                 f"{len(sample_results)}, buffer length: {data_buffer.get_buffer_length()}/{args.rollout_batch_size}"
             )
 
         except Exception as err:
-            print(f"[get_rollout_data] Failed to get rollout data: {err}, retry times: {retry_times}")
+            if isinstance(err, requests.RequestException) and batch_added and batch_id:
+                raise RuntimeError("Rollout batch acknowledgement failed") from err
+            print(
+                f"[get_rollout_data] Failed to get rollout data: {err}, retry times: {retry_times}"
+            )
 
-    if len(all_meta_info) > 0 and "finished_groups" in all_meta_info[0]:
-        finished_groups_instance_id_list = []
-        for item in all_meta_info:
-            finished_groups_instance_id_list.extend(item["finished_groups"])
-
+    if finished_groups_instance_id_list:
         data_buffer.update_metadata({str(rollout_id): finished_groups_instance_id_list})
 
     print("finally buffered trainable group count: ", data_buffer.get_buffer_length())
@@ -685,7 +1004,18 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
             f"buffer_length={data_buffer.get_buffer_length()}, required={args.rollout_batch_size}"
         )
 
+    buffered_before_consume = data_buffer.get_buffer_length()
     final_return_results = data_buffer.get_samples(args.rollout_batch_size)
+    _timing_emit(
+        "rollout_batch_sealed",
+        rollout_id=rollout_id,
+        required_groups=args.rollout_batch_size,
+        consumed_groups=len(final_return_results),
+        buffered_groups=buffered_before_consume,
+        leftover_groups=data_buffer.get_buffer_length(),
+        candidate_pool_size=int(os.environ.get("AIEVOBOX_POOL_SIZE") or 0),
+        collection_time_s=round(_timing_now() - collection_started, 3),
+    )
     for group in final_return_results:
         for sample in group:
             if sample.reward is None:
@@ -694,36 +1024,41 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                     "The rollout buffer is likely underfilled."
                 )
             metrics.record("used/reward", float(sample.reward), AggType.MEAN)
-            metrics.record("used/response_length", float(sample.response_length), AggType.MEAN)
+            metrics.record(
+                "used/response_length", float(sample.response_length), AggType.MEAN
+            )
             meta = getattr(sample, "metadata", {}) or {}
-            metrics.record("used/weight_version", float(meta.get("weight_version", 0)), AggType.MEAN)
-    metrics.record("used/count", float(sum(len(g) for g in final_return_results)), AggType.SUM)
+            metrics.record(
+                "used/weight_version",
+                float(meta.get("weight_version", 0)),
+                AggType.MEAN,
+            )
+    metrics.record(
+        "used/count", float(sum(len(g) for g in final_return_results)), AggType.SUM
+    )
     metrics.push(step=rollout_id)
 
-    # In colocate mode, training and inference share the same GPUs, so before
-    # the training step begins we must kill all env processes (so no env keeps
-    # sending LLM requests to SGLang) and abort residual SGLang requests (so
-    # flush_cache during release/resume succeeds immediately). This whole
-    # block is colocate-only.
-    #
-    # In non-colocate mode, training and inference use SEPARATE GPUs — there is
-    # no release/resume memory cycle and no flush_cache. Killing the launcher
-    # here is actively harmful: START_ROLLOUT is only True on the first rollout,
-    # so once the launcher is killed it is never restarted, and subsequent
-    # rollout rounds have no envs producing data → buffer never fills → the
-    # pipeline stalls forever (the run gets stuck on step 2). Therefore in
-    # non-colocate mode we keep the launcher alive so it keeps producing
-    # trajectories across rollout rounds.
-    colocate = os.environ.get("SLIME_COLOCATE", "false").lower() in ("true", "1")
-    if colocate:
+    # Colocate runs must release inference resources before training. A
+    # batch-scoped non-colocate run also stops here: it deliberately cancels
+    # the slow candidates after the first 32 valid groups seal the batch, then
+    # starts a fresh candidate pool for the next optimizer step.
+    colocate = colocate_enabled(os.environ.get("SLIME_COLOCATE", "false"))
+    batch_scoped = colocate_enabled(
+        os.environ.get("AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH", "false")
+    )
+    if colocate or batch_scoped:
         try:
             stop_url = f"{base_url}/stop_rollout"
-            resp = requests.post(stop_url, timeout=15)
+            resp = requests.post(stop_url, timeout=_stop_rollout_http_timeout_s())
             if resp.status_code == 200:
-                logger.info(f"[generate_rollout] Stopped all envs (kill launcher.py)")
+                logger.info(
+                    "[generate_rollout] Stopped candidate producer after sealed batch"
+                )
                 print(f"[generate_rollout] Stopped all envs before returning data")
             else:
-                logger.warning(f"[generate_rollout] stop_rollout returned HTTP {resp.status_code}")
+                logger.warning(
+                    f"[generate_rollout] stop_rollout returned HTTP {resp.status_code}"
+                )
         except Exception as e:
             logger.warning(f"[generate_rollout] Failed to stop envs: {e}")
 
@@ -758,32 +1093,25 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer, evaluation:
                             timeout=10,
                         )
                     except Exception as e:
-                        logger.warning(f"[generate_rollout] abort failed for {url}: {e}")
+                        logger.warning(
+                            f"[generate_rollout] abort failed for {url}: {e}"
+                        )
                 logger.info(
                     f"[generate_rollout] Aborted residual requests on "
                     f"{len(worker_urls)} SGLang workers"
                 )
-                print(f"[generate_rollout] Aborted residual requests on {len(worker_urls)} workers")
+                print(
+                    f"[generate_rollout] Aborted residual requests on {len(worker_urls)} workers"
+                )
             else:
-                logger.warning("[generate_rollout] No SGLang worker URLs found to abort")
+                logger.warning(
+                    "[generate_rollout] No SGLang worker URLs found to abort"
+                )
         except Exception as e:
             logger.warning(f"[generate_rollout] Failed to abort SGLang workers: {e}")
 
         # Give SGLang a moment to process the abort and clean up
         time.sleep(3)
-    else:
-        # Non-colocate: stop launcher so the next rollout_id can restart it
-        # with current weights. The launcher starts a fixed batch (pool_size)
-        # and does NOT replenish, so keeping it alive means no new data after
-        # the batch finishes. The next generate_rollout call will start_rollout
-        # a fresh launcher with the updated weight version.
-        try:
-            requests.post(f"{base_url}/stop_rollout", timeout=15)
-            logger.info(f"[generate_rollout] Non-colocate: stopped launcher (will restart next rollout)")
-            print(f"[generate_rollout] Non-colocate: launcher stopped")
-        except Exception as e:
-            logger.warning(f"[generate_rollout] stop_rollout failed: {e}")
-
     return final_return_results
 
 
@@ -802,18 +1130,27 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
         print(f"start rollout with payload: {start_inform}")
         print(f"start rollout id: {rollout_id}")
         START_ROLLOUT = False
-    elif not evaluation:
-        # rollout_id > 1: restart launcher so new envs use current weights.
-        # The old launcher's envs were started with a stale weight_version and
-        # their data would be filtered out by weight_version check; worse, the
-        # launcher starts a fixed batch (pool_size) and does NOT replenish, so
-        # once those envs finish there is no new data at all. Stop the old
-        # launcher and start a fresh one each rollout round.
+    elif restart_launcher_each_step(
+        evaluation=evaluation,
+        colocate=colocate_enabled(os.environ.get("SLIME_COLOCATE", "false")),
+        batch_scoped=colocate_enabled(
+            os.environ.get("AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH", "false")
+        ),
+    ):
+        # Colocate and batch-scoped rollout both release their launcher after
+        # sealing a batch, so the next optimizer step needs a fresh producer.
         try:
-            requests.post(f"{args.rollout_buffer_url}/stop_rollout", timeout=15)
-            logger.info(f"[generate_rollout] Stopped old launcher before rollout_id={rollout_id}")
+            requests.post(
+                f"{args.rollout_buffer_url}/stop_rollout",
+                timeout=_stop_rollout_http_timeout_s(),
+            )
+            logger.info(
+                f"[generate_rollout] Stopped old launcher before rollout_id={rollout_id}"
+            )
         except Exception as e:
-            logger.warning(f"[generate_rollout] stop_rollout before restart failed: {e}")
+            logger.warning(
+                f"[generate_rollout] stop_rollout before restart failed: {e}"
+            )
         metadata = data_buffer.get_metadata()
         start_inform = start_rollout(args.rollout_buffer_url, args, metadata)
         print(f"restart rollout for rollout_id={rollout_id}: {start_inform}")
@@ -821,14 +1158,22 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
     rollout_start = _timing_now()
     # train_time = time slime spent on the GRPO update + ckpt between the end
     # of the previous rollout call and the start of this one (None for step 0).
-    train_time_s = (rollout_start - _prev_rollout_end) if _prev_rollout_end is not None else None
+    train_time_s = (
+        (rollout_start - _prev_rollout_end) if _prev_rollout_end is not None else None
+    )
 
-    sample_groups = run(generate_rollout_async(args, rollout_id, data_buffer, evaluation))
+    sample_groups = run(
+        generate_rollout_async(args, rollout_id, data_buffer, evaluation)
+    )
     if evaluation:
         rollout_end = _timing_now()
         _prev_rollout_end = rollout_end
         _step_ts = time.time()
-        _wu_interval = round(_step_ts - _prev_rollout_step_ts, 3) if _prev_rollout_step_ts is not None else None
+        _wu_interval = (
+            round(_step_ts - _prev_rollout_step_ts, 3)
+            if _prev_rollout_step_ts is not None
+            else None
+        )
         _timing_emit(
             "rollout_step",
             rollout_id=rollout_id,
@@ -845,7 +1190,11 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
     sample_groups = run(attach_teacher_log_probs(args, sample_groups))
     rollout_end = _timing_now()
     _step_ts = time.time()
-    _wu_interval = round(_step_ts - _prev_rollout_step_ts, 3) if _prev_rollout_step_ts is not None else None
+    _wu_interval = (
+        round(_step_ts - _prev_rollout_step_ts, 3)
+        if _prev_rollout_step_ts is not None
+        else None
+    )
     _timing_emit(
         "rollout_step",
         rollout_id=rollout_id,

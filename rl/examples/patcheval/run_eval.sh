@@ -61,6 +61,11 @@ case "${PATCH_EVAL_BASELINE}" in
     PATCH_EVAL_AGENT_TIMEOUT_S=${PATCH_EVAL_AGENT_TIMEOUT_S:-2700}
     run_label="openhands-${PATCH_EVAL_AGENT_EXPERIMENT}"
     ;;
+  opencode)
+    : "${PATCH_EVAL_MODEL:?Set PATCH_EVAL_MODEL to the exact OpenAI-compatible route ID}"
+    PATCH_EVAL_AGENT_TIMEOUT_S=${PATCH_EVAL_AGENT_TIMEOUT_S:-2700}
+    run_label="opencode-${PATCH_EVAL_AGENT_EXPERIMENT}"
+    ;;
   *) echo "Unsupported PATCH_EVAL_BASELINE: ${PATCH_EVAL_BASELINE}" >&2; exit 2 ;;
 esac
 

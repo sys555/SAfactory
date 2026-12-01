@@ -78,7 +78,12 @@ class AdmissionController:
                     self.rejected_total += 1
                     raise AdmissionRejected("gateway is draining", 503)
 
-                if self.cfg.max_steps >= 0 and binding.step_count_for(ctx.requested_model) >= self.cfg.max_steps:
+                counted_steps = (
+                    binding.tool_step_count_for(ctx.requested_model)
+                    if self.cfg.step_count_mode == "tool_calls"
+                    else binding.step_count_for(ctx.requested_model)
+                )
+                if self.cfg.max_steps >= 0 and counted_steps >= self.cfg.max_steps:
                     binding.mark_model_truncated(
                         ctx.requested_model,
                         "max_steps_reached",

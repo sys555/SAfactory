@@ -21,6 +21,10 @@ RUNTIME_INDEX_SQL = (
     ON job_environments(job_id, is_deleted, id)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_job_environments_job_finished_id
+    ON job_environments(job_id, finished, id)
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_session_steps_job_trainable_id
     ON session_steps(job_id, is_trainable, id)
     """,
@@ -256,6 +260,8 @@ class SqliteStrategy(StorageStrategy):
             rows = rows.filter(job_id=query.job_id)
         if query.env_id:
             rows = rows.filter(env_id=query.env_id)
+        if query.env_ids:
+            rows = rows.filter(env_id__in=query.env_ids)
         if query.after_id:
             rows = rows.filter(id__gt=query.after_id)
         if query.finished is not None:

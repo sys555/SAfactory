@@ -279,6 +279,8 @@ class GatewayRequestLogger:
             "llm_step_count": binding.step_count_for(ctx.requested_model) if binding else None,
             "session_llm_step_count": binding.llm_step_count if binding else None,
             "llm_step_count_by_model": dict(binding.llm_step_count_by_model) if binding else None,
+            "tool_step_count": binding.tool_step_count_for(ctx.requested_model) if binding else None,
+            "tool_step_count_by_model": dict(binding.tool_step_count_by_model) if binding else None,
             "truncated": binding.is_model_truncated(ctx.requested_model) if binding else None,
             "session_truncated": binding.truncated if binding else None,
             "truncate_reason": binding.model_truncate_reason(ctx.requested_model) if binding else None,

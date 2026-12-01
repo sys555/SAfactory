@@ -6,6 +6,7 @@ Embedded in the slime_generator process.  Provides a single HTTP endpoint
 fronted by the Safactory gateway (docker -> gateway -> llm_proxy -> sglang):
 
     POST /v1/chat/completions   (session id via X-Safactory-Session-Id header)
+    POST /v1/responses          (Codex/Coding Agent)
 
 Training data (tokens, masks, mm_train_inputs) is read directly from the
 shared TrajectoryMaskBuilder in memory — no HTTP round-trip needed.
@@ -31,6 +32,7 @@ from utils import get_env
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 
 # Add AIEvoBox to path
 AIEVOBOX_ROOT = get_env("AIEVOBOX_ROOT")
@@ -74,6 +76,16 @@ if MASK_DIR not in sys.path:
 
 from trajectory_mask_builder import PreparedPrompt, TrajectoryMaskBuilder
 from chat_template_adapter import create_adapter
+from generation_limits import limit_tool_calls, resolve_max_new_tokens
+from responses_adapter import (
+    ResponsesProtocolError,
+    build_response as build_responses_response,
+    manager_message as responses_manager_message,
+    output_items as responses_output_items,
+    response_sse_events,
+    translate_input as translate_responses_input,
+    translate_tools as translate_responses_tools,
+)
 
 app = FastAPI(title="LLM Proxy Server", debug=True)
 
@@ -118,6 +130,7 @@ class ProxyState:
         self._http_client: Optional[httpx.AsyncClient] = None
         self._builder_executor: Optional[ThreadPoolExecutor] = None
         self.max_length: Optional[int] = None
+        self.max_response_length: Optional[int] = None
         # Sampling params
         self.temperature: float = 1.0
         self.top_p: float = 1.0
@@ -165,6 +178,78 @@ class ProxyState:
 STATE = ProxyState()
 
 
+def _stream_response(response: dict, message_obj: dict, finish_reason: str) -> StreamingResponse:
+    """Convert a non-streaming chat completion response to SSE stream.
+
+    The Safactory gateway expects standard OpenAI SSE chunks when the client
+    sends stream=True.  The llm_proxy always calls SGLang /generate with
+    stream=False (to get the full response at once for trajectory recording),
+    then converts the result to SSE here so the gateway can properly parse
+    and store the assistant message in its trajectory DB.
+
+    Without this, the gateway receives a raw JSON blob as a single "chunk",
+    _collect_stream_metadata cannot extract the assistant message, and the
+    stored response is empty — leading to response_length=0 and reward=0.
+    """
+    chunk_id = response["id"]
+    created = response["created"]
+    model = response.get("model", "proxy")
+
+    def _generate():
+        # First chunk: role + full content
+        first_chunk = {
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "content": message_obj.get("content", ""),
+                },
+                "finish_reason": None,
+            }],
+        }
+        if message_obj.get("tool_calls"):
+            first_chunk["choices"][0]["delta"]["tool_calls"] = message_obj["tool_calls"]
+        yield f"data: {json.dumps(first_chunk, ensure_ascii=False)}\n\n"
+
+        # Final chunk: finish_reason
+        final_chunk = {
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": finish_reason,
+            }],
+        }
+        # Carry the upstream weight_version through the SSE stream so the
+        # gateway can persist it in telemetry metadata; without this the RL
+        # buffer's weight_version filter rejects every group (stuck at 0)
+        # once current_version rolls past off_by_n.
+        metadata = response.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("weight_version") is not None:
+            final_chunk["metadata"] = metadata
+        yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
+
+        # Done
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.post("/v1/chat/completions")
 async def proxy_chat_completions(request: Request):
     """
@@ -205,6 +290,13 @@ async def proxy_chat_completions(request: Request):
     temperature = payload.get("temperature", STATE.temperature)
     top_p = payload.get("top_p", STATE.top_p)
     max_tokens = payload.get("max_tokens")
+    is_stream = bool(payload.get("stream", False))
+    remaining_tool_steps = request.headers.get("x-safactory-tool-steps-remaining")
+    if remaining_tool_steps is not None:
+        try:
+            remaining_tool_steps = int(remaining_tool_steps)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid tool step budget") from exc
 
     # Prepare input tokens (with multimodal state like cumulative image_data).
     # Run in thread pool to avoid blocking the event loop (CPU-bound tokenization)
@@ -220,35 +312,35 @@ async def proxy_chat_completions(request: Request):
     input_ids = prep.input_ids
     image_data = prep.image_data
 
-    # Calculate max_new_tokens
-    if STATE.max_length is not None:
-        remaining = STATE.max_length - len(input_ids)
-        if max_tokens is not None:
-            max_new_tokens = min(max_tokens, remaining)
-        else:
-            max_new_tokens = remaining
-
-        if max_new_tokens <= 0:
-            logger.warning(f"Token budget exhausted: input_ids={len(input_ids)}, max_length={STATE.max_length}")
-            # Return empty response
-            return {
-                "id": f"chatcmpl-{session_id}-{int(time.time())}",
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": "proxy",
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": ""},
-                    "finish_reason": "length"
-                }],
-                "usage": {
-                    "prompt_tokens": len(input_ids),
-                    "completion_tokens": 0,
-                    "total_tokens": len(input_ids)
-                }
+    max_new_tokens = resolve_max_new_tokens(
+        max_tokens,
+        input_length=len(input_ids),
+        max_length=STATE.max_length,
+        max_response_length=STATE.max_response_length,
+    )
+    if max_new_tokens <= 0:
+        logger.warning(f"Token budget exhausted: input_ids={len(input_ids)}, max_length={STATE.max_length}")
+        # Build empty response
+        _empty_msg = {"role": "assistant", "content": ""}
+        _empty_response = {
+            "id": f"chatcmpl-{session_id}-{int(time.time())}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": "proxy",
+            "choices": [{
+                "index": 0,
+                "message": _empty_msg,
+                "finish_reason": "length"
+            }],
+            "usage": {
+                "prompt_tokens": len(input_ids),
+                "completion_tokens": 0,
+                "total_tokens": len(input_ids)
             }
-    else:
-        max_new_tokens = max_tokens or 256
+        }
+        if is_stream:
+            return _stream_response(_empty_response, _empty_msg, "length")
+        return _empty_response
 
     # Build /generate request
     generate_payload = {
@@ -310,7 +402,10 @@ async def proxy_chat_completions(request: Request):
 
     # Convert model text-format tool calls into OpenAI `tool_calls` so
     # OpenHands executes them (e.g. Qwen emits <function=...> as text).
-    msg_content, tool_calls, tool_finish = STATE.chat_template_adapter.parse_tool_calls(assistant_text)
+    msg_content, tool_calls, tool_finish = STATE.chat_template_adapter.parse_tool_calls(
+        assistant_text, tools
+    )
+    tool_calls = limit_tool_calls(tool_calls, remaining_tool_steps)
     if tool_calls:
         message_obj = {"role": "assistant", "content": msg_content, "tool_calls": tool_calls}
         resp_finish_reason = tool_finish
@@ -362,6 +457,170 @@ async def proxy_chat_completions(request: Request):
         }
     }
 
+    if is_stream:
+        return _stream_response(response, message_obj, resp_finish_reason)
+    return response
+
+
+@app.post("/v1/responses")
+async def proxy_responses(request: Request):
+    """Serve Codex's Responses API using the same token-capturing pipeline."""
+    session_id = request.headers.get("x-safactory-session-id")
+    if not session_id:
+        raise HTTPException(
+            status_code=400,
+            detail="missing X-Safactory-Session-Id header (gateway must front the llm_proxy)",
+        )
+    if STATE.remote_engine_url is None or STATE.tokenizer is None:
+        raise HTTPException(status_code=503, detail="Proxy not initialized.")
+
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+    if payload.get("previous_response_id") or payload.get("store") is True:
+        raise HTTPException(
+            status_code=400,
+            detail="Send full input history with store=false; stored responses are unsupported",
+        )
+
+    try:
+        messages = translate_responses_input(
+            payload.get("input", []), payload.get("instructions")
+        )
+        tools = translate_responses_tools(payload.get("tools"))
+    except ResponsesProtocolError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    messages = STATE.chat_template_adapter.normalize_messages(messages)
+
+    temperature = payload.get("temperature", STATE.temperature)
+    top_p = payload.get("top_p", STATE.top_p)
+    max_tokens = payload.get("max_output_tokens")
+    is_stream = bool(payload.get("stream", False))
+    model = str(payload.get("model") or "proxy")
+
+    loop = asyncio.get_running_loop()
+    builder_executor = STATE.get_builder_executor()
+    prep: PreparedPrompt = await loop.run_in_executor(
+        builder_executor,
+        STATE.trajectory_mask_builder.prepare_generate_input,
+        session_id,
+        messages,
+        tools,
+    )
+    input_ids = prep.input_ids
+    image_data = prep.image_data
+
+    max_new_tokens = resolve_max_new_tokens(
+        max_tokens,
+        input_length=len(input_ids),
+        max_length=STATE.max_length,
+        max_response_length=STATE.max_response_length,
+    )
+
+    if max_new_tokens <= 0:
+        response = build_responses_response(
+            model=model,
+            output=responses_output_items("", None, payload.get("tools")),
+            input_tokens=len(input_ids),
+            output_tokens=0,
+            finish_reason="length",
+        )
+        if is_stream:
+            return StreamingResponse(
+                response_sse_events(response), media_type="text/event-stream"
+            )
+        return response
+
+    generate_payload = {
+        "input_ids": input_ids,
+        "sampling_params": {
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_new_tokens": max_new_tokens,
+        },
+        "return_logprob": True,
+        "stream": False,
+    }
+    if image_data:
+        generate_payload["image_data"] = image_data
+
+    try:
+        resp = await STATE.get_http_client().post(
+            f"{STATE.remote_engine_url}/generate",
+            json=generate_payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-SMG-Routing-Key": session_id,
+            },
+        )
+        resp.raise_for_status()
+        resp_json = resp.json()
+    except Exception as exc:
+        import traceback
+
+        logger.error("Responses /generate failed: %s", traceback.format_exc())
+        raise HTTPException(
+            status_code=502, detail=f"Failed to call /generate: {exc}"
+        ) from exc
+
+    output_ids = resp_json.get("output_ids", [])
+    output_logprobs = resp_json.get("meta_info", {}).get(
+        "output_token_logprobs", []
+    )
+    finish_reason_info = resp_json.get("meta_info", {}).get("finish_reason", {})
+    finish_reason = (
+        finish_reason_info.get("type", "stop")
+        if isinstance(finish_reason_info, dict)
+        else "stop"
+    )
+    assistant_text = resp_json.get("text", "")
+    content, tool_calls, _tool_finish = STATE.chat_template_adapter.parse_tool_calls(
+        assistant_text, tools
+    )
+    manager_msg = responses_manager_message(content, tool_calls)
+
+    if STATE.trajectory_mask_builder is not None:
+        try:
+            trie_msg = STATE.chat_template_adapter.normalize_messages(
+                [copy.deepcopy(manager_msg)]
+            )[0]
+            await loop.run_in_executor(
+                builder_executor,
+                STATE.trajectory_mask_builder.record_generation,
+                prep,
+                output_ids,
+                output_logprobs,
+                assistant_text,
+                finish_reason,
+                trie_msg,
+            )
+        except Exception:
+            import traceback
+
+            logger.warning(
+                "Failed to save Responses trajectory: %s", traceback.format_exc()
+            )
+
+    output = responses_output_items(content, tool_calls, payload.get("tools"))
+    response = build_responses_response(
+        model=model,
+        output=output,
+        input_tokens=len(input_ids),
+        output_tokens=len(output_ids),
+        finish_reason=finish_reason,
+        weight_version=resp_json.get("meta_info", {}).get("weight_version"),
+    )
+    if is_stream:
+        return StreamingResponse(
+            response_sse_events(response),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
     return response
 
 

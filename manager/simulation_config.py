@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import os
+import re
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -32,28 +35,48 @@ _RJOB_DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_delete_duration": "",
     "keep_failed_jobs": False,
     "submit_concurrency": 0,
+    "cleanup_timeout_s": 30.0,
+    "cleanup_poll_interval_s": 1.0,
     "resume_cleanup_timeout_s": 120.0,
     "resume_cleanup_poll_interval_s": 1.0,
 }
 
 _SANDBOX_DEFAULT_CONFIG: Dict[str, Any] = {
-    "domain": "https://h.pjlab.org.cn/brainbox",
-    "protocol": "https",
+    "domain": "deepenv.sandbox.pjlab.org.cn",
+    "protocol": "http",
     "project": "",
+    "project_env": "OPEN_SANDBOX_PROJECT",
     "api_key": "",
     "api_key_env": "OPEN_SANDBOX_API_KEY",
-    "environment_id": "",
     "gateway_base_url": "",
     "command_port": 44772,
     "lifecycle_minutes": 120,
     "request_timeout_s": 60.0,
     "create_timeout_s": 600.0,
+    "create_max_attempts": 6,
+    "create_retry_backoff_s": 2.0,
+    "bootstrap_timeout_s": 120.0,
+    "cancel_timeout_s": 10.0,
     "command_timeout_s": 720.0,
     "startup_concurrency": 8,
     "cleanup_on_finish": True,
     "use_server_proxy": True,
     "skip_health_check": False,
+    "idle_entrypoint": ["tail", "-f", "/dev/null"],
+    "poll_interval_s": 2.0,
+    "result_artifact_root": "/sandbox-data/results",
+    "resource": {},
+    "extensions": {},
+    "volumes": [],
+    "network": {"allow": [], "deny": []},
+    "metadata": {},
 }
+
+_SANDBOX_TIMEOUT_KEYS = (
+    "request_timeout_s", "create_timeout_s", "bootstrap_timeout_s",
+    "cancel_timeout_s", "command_timeout_s", "poll_interval_s",
+)
+_SANDBOX_BOOL_KEYS = ("cleanup_on_finish", "use_server_proxy", "skip_health_check")
 
 
 def load_rjob_global_config(path: str) -> Dict[str, Any]:
@@ -112,11 +135,21 @@ def _normalize_rjob_config(section: Dict[str, Any]) -> Dict[str, Any]:
         merged[key] = str(merged.get(key) or "").strip()
 
     merged["verifyssl"] = _as_bool(merged.get("verifyssl"), default=True)
-    merged["cleanup_on_finish"] = _as_bool(merged.get("cleanup_on_finish"), default=True)
+    merged["cleanup_on_finish"] = _as_bool(
+        merged.get("cleanup_on_finish"), default=True
+    )
     merged["no_packaging"] = _as_bool(merged.get("no_packaging"), default=True)
     merged["keep_failed_jobs"] = _as_bool(merged.get("keep_failed_jobs"), default=False)
     merged["retries"] = max(0, int(merged.get("retries") or 0))
     merged["poll_interval_s"] = max(0.1, float(merged.get("poll_interval_s") or 5.0))
+    merged["cleanup_timeout_s"] = max(
+        1.0,
+        float(merged.get("cleanup_timeout_s") or 30.0),
+    )
+    merged["cleanup_poll_interval_s"] = max(
+        0.1,
+        float(merged.get("cleanup_poll_interval_s") or 1.0),
+    )
     merged["resume_cleanup_timeout_s"] = max(
         1.0,
         float(merged.get("resume_cleanup_timeout_s") or 120.0),
@@ -133,7 +166,7 @@ def _normalize_rjob_config(section: Dict[str, Any]) -> Dict[str, Any]:
 def load_sandbox_global_config(path: str) -> Dict[str, Any]:
     path = str(path or "").strip()
     if not path:
-        return _normalize_sandbox_config({})
+        return {}
     cfg = load_yaml_file(str(_resolve_config_path(path)))
     cluster = cfg.get("cluster") if isinstance(cfg.get("cluster"), dict) else {}
     section: Dict[str, Any] = {}
@@ -141,33 +174,217 @@ def load_sandbox_global_config(path: str) -> Dict[str, Any]:
         section.update(cluster.get("sandbox") or {})
     if isinstance(cfg.get("sandbox"), dict):
         section.update(cfg.get("sandbox") or {})
-    return _normalize_sandbox_config(section)
+    for key in ("network_policy", "networkPolicy"):
+        if key in section:
+            raise ValueError(f"sandbox.{key} is not supported; use global sandbox.network.allow/deny")
+    if "network" in section:
+        section["network"] = _normalize_sandbox_network(section["network"])
+    return _canonicalize_sandbox_input(section)
 
 
-def _normalize_sandbox_config(section: Dict[str, Any]) -> Dict[str, Any]:
-    merged = {**_SANDBOX_DEFAULT_CONFIG, **dict(section or {})}
-    for key in (
-        "domain",
-        "protocol",
-        "project",
-        "api_key",
-        "api_key_env",
-        "environment_id",
-        "gateway_base_url",
+def _normalize_sandbox_network(value: Any) -> Dict[str, List[str]]:
+    """Normalize global egress targets without resolving DNS or mutating input."""
+    if not isinstance(value, Mapping) or set(value) - {"allow", "deny"}:
+        raise ValueError("sandbox.network must be a mapping containing only allow and deny")
+    result: Dict[str, List[str]] = {"allow": [], "deny": []}
+    for action in result:
+        targets = value.get(action, [])
+        if not isinstance(targets, list):
+            raise ValueError(f"sandbox.network.{action} must be a list of targets")
+        for target in targets:
+            if not isinstance(target, str) or not target.strip():
+                raise ValueError(f"sandbox.network.{action} targets must be non-empty strings")
+            target = target.strip()
+            try:
+                if "%" in target:
+                    raise ValueError("scoped IP addresses are not supported")
+                target = str(ipaddress.ip_network(target) if "/" in target else ipaddress.ip_address(target))
+            except ValueError:
+                wildcard = target.startswith("*.")
+                domain = target[2:] if wildcard else target
+                domain = domain.removesuffix(".").lower()
+                labels = domain.split(".")
+                if (
+                    len(domain) > 253
+                    or all(char in "0123456789." for char in domain)
+                    or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)
+                ):
+                    raise ValueError(f"invalid sandbox.network.{action} target: {target!r}") from None
+                target = ("*." if wildcard else "") + domain
+            if target not in result[action]:
+                result[action].append(target)
+    return result
+
+
+def _build_sandbox_network_policy(network: Mapping[str, Any]) -> Dict[str, Any]:
+    """Always default-deny; never send the platform a deny-only rule list."""
+    network = _normalize_sandbox_network(network)
+
+    def covered(target: str, denied: str) -> bool:
+        try:
+            candidate, excluded = ipaddress.ip_network(target), ipaddress.ip_network(denied)
+        except ValueError:
+            return target == denied or (denied.startswith("*.") and target.endswith(denied[1:]))
+        return candidate.version == excluded.version and candidate.subnet_of(excluded)
+
+    allowed = [target for target in network["allow"] if not any(
+        covered(target, denied) for denied in network["deny"]
+    )]
+    # A more-specific allow must not defeat a broader deny. If nothing remains,
+    # omit redundant denies: this platform treats deny-only rules as a blacklist.
+    rules = [
+        {"action": action, "target": target}
+        for action, targets in (("deny", network["deny"]), ("allow", allowed))
+        for target in targets
+    ] if allowed else []
+    return {"defaultAction": "deny", "egress": rules}
+
+
+def _canonicalize_sandbox_input(
+    section: Dict[str, Any], *, context: str = "",
+) -> Dict[str, Any]:
+    """Validate input-only selectors and resolve aliases before merging scopes."""
+    normalized = dict(section or {})
+    if "creation_mode" in normalized:
+        raise ValueError(
+            f"sandbox.creation_mode{context} is no longer supported; remove it: "
+            "Sandbox instances are always created via the API"
+        )
+    for key in ("environment_id", "environmentId"):
+        if key in normalized:
+            raise ValueError(
+                f"sandbox.{key}{context} is not supported: Sandbox mode creates instances directly "
+                "via the API; configure project, image, and volumes instead"
+            )
+    for key, expected in (
+        ("execution_mode", "execd_command"), ("lifecycle_policy", "per_episode"),
     ):
+        if key in normalized:
+            value = str(normalized[key] or expected).strip() or expected
+            if value != expected:
+                raise ValueError(f"sandbox.{key}{context} must be {expected}")
+            normalized.pop(key)
+    if "idle_entrypoint" not in normalized and "idle_command" in normalized:
+        normalized["idle_entrypoint"] = normalized["idle_command"]
+    normalized.pop("idle_command", None)
+    if normalized.get("idle_entrypoint") is None:
+        normalized.pop("idle_entrypoint", None)
+    return normalized
+
+
+def _normalize_sandbox_config(
+    section: Dict[str, Any], *, agent_overrides: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """Merge input scopes, then resolve and validate their effective configuration."""
+    global_cfg = _canonicalize_sandbox_input(section)
+    agent_cfg = _canonicalize_sandbox_input(agent_overrides or {})
+    for key in ("network_policy", "networkPolicy"):
+        if key in global_cfg:
+            raise ValueError(f"sandbox.{key} is not supported; use global sandbox.network.allow/deny")
+    for key in ("network", "network_policy", "networkPolicy"):
+        if key in agent_cfg:
+            raise ValueError(f"agent sandbox.{key} is not supported; network policy must be configured globally")
+    merged = {**_SANDBOX_DEFAULT_CONFIG, **global_cfg, **agent_cfg}
+    for key in ("env", "resource", "extensions", "metadata"):
+        base, override = global_cfg.get(key) or {}, agent_cfg.get(key) or {}
+        if not isinstance(base, dict) or not isinstance(override, dict):
+            raise ValueError(f"sandbox.{key} must be a mapping")
+        merged[key] = {**base, **override}
+    merged["embedded_files"] = [
+        *list(global_cfg.get("embedded_files") or []),
+        *list(agent_cfg.get("embedded_files") or []),
+    ]
+    # Numeric zero retains its historical scope-dependent meaning: global zero
+    # selects the default, while a supplied agent zero clamps to the minimum.
+    for key, minimum, maximum in (
+        ("command_port", 1, 65535), ("lifecycle_minutes", 3, 1440),
+        ("startup_concurrency", 1, None),
+        ("create_max_attempts", 1, None),
+    ):
+        raw_value = agent_cfg.get(key)
+        if raw_value is None:
+            raw_value = global_cfg.get(key) or _SANDBOX_DEFAULT_CONFIG[key]
+        value = max(minimum, int(raw_value))
+        merged[key] = min(maximum, value) if maximum is not None else value
+    for key in _SANDBOX_TIMEOUT_KEYS:
+        minimum = 0.1 if key == "poll_interval_s" else 1.0
+        raw_value = agent_cfg.get(key)
+        if raw_value is None:
+            raw_value = global_cfg.get(key) or _SANDBOX_DEFAULT_CONFIG[key]
+        merged[key] = max(minimum, float(raw_value))
+    merged["create_retry_backoff_s"] = max(
+        0.0, float(merged.get("create_retry_backoff_s") or 0.0)
+    )
+    for key in _SANDBOX_BOOL_KEYS:
+        merged[key] = _as_bool(merged[key], default=bool(_SANDBOX_DEFAULT_CONFIG[key]))
+    entrypoint = merged["idle_entrypoint"]
+    if isinstance(entrypoint, str):
+        entrypoint = entrypoint.strip()
+    elif isinstance(entrypoint, (list, tuple)):
+        entrypoint = [str(item) for item in entrypoint if str(item)]
+    else:
+        raise ValueError("sandbox.idle_entrypoint must be a string or list")
+    merged["idle_entrypoint"] = entrypoint or list(_SANDBOX_DEFAULT_CONFIG["idle_entrypoint"])
+    merged["result_artifact_root"] = str(
+        merged.get("result_artifact_root") or _SANDBOX_DEFAULT_CONFIG["result_artifact_root"]
+    ).strip()
+    if merged["result_artifact_root"] != "/sandbox-data/results":
+        raise ValueError("sandbox.result_artifact_root must be /sandbox-data/results for persistent results")
+    raw_domain = str(merged.get("domain") or "").strip()
+    raw_protocol = str(merged.get("protocol") or "").strip().lower().rstrip(":/")
+    if "://" in raw_domain:
+        parsed_domain = urlsplit(raw_domain)
+        raw_protocol = parsed_domain.scheme.lower() or raw_protocol
+        raw_domain = parsed_domain.netloc + parsed_domain.path
+    elif raw_domain.startswith("//"):
+        parsed_domain = urlsplit(f"{raw_protocol or 'http'}:{raw_domain}")
+        raw_domain = parsed_domain.netloc + parsed_domain.path
+    merged["domain"] = raw_domain.strip().rstrip("/")
+    merged["protocol"] = raw_protocol or "http"
+    for key in ("project", "project_env", "api_key", "api_key_env", "gateway_base_url"):
         merged[key] = str(merged.get(key) or "").strip()
+    for key in ("api_key", "project"):
+        if f"{key}_env" in agent_cfg and key not in agent_cfg:
+            merged[key] = ""
+    if not merged["project"] and merged["project_env"]:
+        merged["project"] = str(os.getenv(merged["project_env"], "")).strip()
     if not merged["api_key"] and merged["api_key_env"]:
         merged["api_key"] = str(os.getenv(merged["api_key_env"], "")).strip()
-    merged["command_port"] = min(65535, max(1, int(merged.get("command_port") or 44772)))
-    merged["lifecycle_minutes"] = min(1440, max(3, int(merged.get("lifecycle_minutes") or 120)))
-    merged["startup_concurrency"] = max(1, int(merged.get("startup_concurrency") or 8))
-    for key in ("request_timeout_s", "create_timeout_s", "command_timeout_s"):
-        merged[key] = max(1.0, float(merged.get(key) or _SANDBOX_DEFAULT_CONFIG[key]))
-    for key in ("cleanup_on_finish", "use_server_proxy", "skip_health_check"):
-        merged[key] = _as_bool(merged.get(key), default=bool(_SANDBOX_DEFAULT_CONFIG[key]))
+    if merged["lifecycle_minutes"] * 60 < merged["command_timeout_s"] + 600:
+        raise ValueError("sandbox.lifecycle_minutes must cover command_timeout_s plus 600 seconds")
+    volumes = merged.get("volumes") or []
+    if not isinstance(volumes, list) or any(not isinstance(volume, dict) for volume in volumes):
+        raise ValueError("sandbox.volumes must be a list of mappings")
+    # Explicit volumes disable the platform's implicit project root mount.
+    # Preserve custom input mounts and always declare writable persistent output.
+    volumes = [dict(volume) for volume in volumes] or [
+        {"name": "project-default-afs", "mountPath": "/sandbox-data", "readOnly": False}
+    ]
+    results_mounts = []
+    for volume in volumes:
+        if "readOnly" in volume:
+            volume["readOnly"] = _as_bool(volume["readOnly"], default=False)
+        if str(volume.get("mountPath") or "").rstrip("/") == merged["result_artifact_root"].rstrip("/"):
+            if volume.get("readOnly", False):
+                raise ValueError("sandbox results volume must set readOnly: false")
+            volume["readOnly"] = False
+            results_mounts.append(volume)
+    if len(results_mounts) > 1:
+        raise ValueError("sandbox.volumes must not contain duplicate results mount paths")
+    if not results_mounts:
+        volumes.append({
+            "name": "project-default-afs", "subPath": "results",
+            "mountPath": merged["result_artifact_root"], "readOnly": False,
+        })
+    merged["volumes"] = volumes
+    merged["network"] = _normalize_sandbox_network(global_cfg.get("network", {}))
     merged["domain"] = merged["domain"].rstrip("/")
     if merged["domain"].endswith("/v1"):
-        raise ValueError("sandbox.domain must not include the /v1 suffix")
+        merged["domain"] = merged["domain"][:-3].rstrip("/")
+    if not merged["domain"]:
+        raise ValueError("sandbox.domain is required")
+    if merged["protocol"] not in {"http", "https"}:
+        raise ValueError("sandbox.protocol must be http or https")
     return merged
 
 
@@ -198,13 +415,14 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
     sandbox_section = (
         load_sandbox_global_config(str(getattr(args, "sandbox_config", "") or ""))
         if mode == "sandbox"
-        else _normalize_sandbox_config({})
+        else {}
     )
-
-    pool_size, warm_pool_size, startup_submit_count, followup_submit_batch = derive_pool_sizing(
-        configured_pool_size=int(args.pool_size),
-        pool_size_override=0,
-        multiplier=float(args.multiplier),
+    pool_size, warm_pool_size, startup_submit_count, followup_submit_batch = (
+        derive_pool_sizing(
+            configured_pool_size=int(args.pool_size),
+            pool_size_override=0,
+            multiplier=float(args.multiplier),
+        )
     )
 
     job_id = str(args.job_id or "").strip() or uuid.uuid4().hex
@@ -222,7 +440,9 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         job_id=job_id,
         agent_root=str(args.agent_root),
         agent_config=None if agent_config is None else str(agent_config),
-        agent_start_config=None if agent_start_config is None else str(agent_start_config),
+        agent_start_config=None
+        if agent_start_config is None
+        else str(agent_start_config),
         storage_type=storage_type,
         db_url=db_url,
         pool_size=pool_size,
@@ -237,7 +457,9 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         agent_start_timeout_s=float(args.agent_start_timeout_s),
         docker_bin=str(args.docker_bin or "docker"),
         docker_pull_policy=str(args.docker_pull_policy or "never").strip().lower(),
-        docker_image_archive_dir=str(getattr(args, "docker_image_archive_dir", "") or "").strip(),
+        docker_image_archive_dir=str(
+            getattr(args, "docker_image_archive_dir", "") or ""
+        ).strip(),
         cleanup_docker_image=bool(getattr(args, "cleanup_docker_image", False)),
         docker_startup_concurrency=max(1, int(args.docker_startup_concurrency or 1)),
         agent_start_timeout_grace_s=_float_at_least(
@@ -323,7 +545,9 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         rjob_config=rjob_section,
         sandbox_config=sandbox_section,
         cleanup_docker_container=bool(getattr(args, "cleanup_docker_container", True)),
-        cleanup_stale_docker_containers=bool(getattr(args, "cleanup_stale_docker_containers", True)),
+        cleanup_stale_docker_containers=bool(
+            getattr(args, "cleanup_stale_docker_containers", True)
+        ),
         max_workers=max_workers,
         rebuild_table=bool(args.rebuild_table),
         resume=bool(getattr(args, "resume", False)),
@@ -336,9 +560,18 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
         flush_interval=float(args.flush_interval),
         rl_group_size=int(args.rl_group_size),
         rl_epoch=max(1, int(args.rl_epoch)),
+        skip_group_ids=tuple(
+            dict.fromkeys(
+                str(group_id).strip()
+                for group_id in getattr(args, "skip_group_ids", [])
+                if str(group_id).strip()
+            )
+        ),
         evaluation_enabled=bool(args.evaluation_enabled),
         circuit_breaker_enabled=bool(getattr(args, "circuit_breaker", True)),
-        circuit_breaker_window=_int_at_least(getattr(args, "circuit_breaker_window", 50), default=50, minimum=1),
+        circuit_breaker_window=_int_at_least(
+            getattr(args, "circuit_breaker_window", 50), default=50, minimum=1
+        ),
         circuit_breaker_min_samples=_int_at_least(
             getattr(args, "circuit_breaker_min_samples", 20),
             default=20,
@@ -365,14 +598,18 @@ def _db_url_for_storage(storage_type: str, raw_db_path: Any) -> str:
         return str(raw_db_path or DEFAULT_SQLITE_DB_URL).strip()
     if storage_type == "cloud":
         if raw_db_path:
-            log.warning("cloud storage ignores --db-path and uses wt-data-gateway default database URIs")
+            log.warning(
+                "cloud storage ignores --db-path and uses wt-data-gateway default database URIs"
+            )
         return ""
     raise ValueError(f"Unsupported storage type: {storage_type!r}")
 
 
 def _validate_storage_db_url(storage_type: str, db_url: str) -> None:
     if db_url.startswith("--db-path"):
-        raise ValueError("--db-path value must be a URI only, for example sqlite://env_trajs.db")
+        raise ValueError(
+            "--db-path value must be a URI only, for example sqlite://env_trajs.db"
+        )
     if storage_type == "sqlite" and not db_url.startswith("sqlite://"):
         raise ValueError(f"sqlite storage requires a sqlite:// db path, got {db_url!r}")
 
@@ -431,6 +668,7 @@ def build_manager_runtime_config(cfg: SimulationRunConfig) -> Dict[str, Any]:
         "row_fetch_timeout_s": float(cfg.row_fetch_timeout_s),
         "database": database_cfg,
         "cluster": {
+            "gateway_base_url": cfg.gateway_base_url,
             "docker": {
                 "bin": cfg.docker_bin,
                 "pull_policy": cfg.docker_pull_policy,
@@ -475,17 +713,22 @@ def load_agent_start_config(path: Optional[str]) -> Dict[str, Any]:
         agents = cfg.get("agents")
         if not isinstance(agents, dict):
             raise ValueError(f"agents must be a mapping in {cfg_path}")
-        return {str(agent_name): _normalize_agent_start_entry(agent_name, spec, cfg_path) for agent_name, spec in agents.items()}
+        return {
+            str(agent_name): _normalize_agent_start_entry(agent_name, spec, cfg_path)
+            for agent_name, spec in agents.items()
+        }
 
     agent_name = str(cfg.get("agent_name") or "").strip()
     if not agent_name:
-        raise ValueError(f"agent start config requires agent_name or agents mapping: {cfg_path}")
-    return {
-        agent_name: _normalize_agent_start_entry(agent_name, cfg, cfg_path)
-    }
+        raise ValueError(
+            f"agent start config requires agent_name or agents mapping: {cfg_path}"
+        )
+    return {agent_name: _normalize_agent_start_entry(agent_name, cfg, cfg_path)}
 
 
-def _normalize_agent_start_entry(agent_name: Any, spec: Any, cfg_path: Path) -> Dict[str, Any]:
+def _normalize_agent_start_entry(
+    agent_name: Any, spec: Any, cfg_path: Path
+) -> Dict[str, Any]:
     docker = _normalize_agent_start_docker(agent_name, spec, cfg_path)
     return {
         "docker": docker,
@@ -494,15 +737,21 @@ def _normalize_agent_start_entry(agent_name: Any, spec: Any, cfg_path: Path) -> 
     }
 
 
-def _normalize_agent_start_docker(agent_name: Any, spec: Any, cfg_path: Path) -> Dict[str, Any]:
+def _normalize_agent_start_docker(
+    agent_name: Any, spec: Any, cfg_path: Path
+) -> Dict[str, Any]:
     if not isinstance(spec, dict):
-        raise ValueError(f"agent start config for {agent_name!r} must be a mapping in {cfg_path}")
+        raise ValueError(
+            f"agent start config for {agent_name!r} must be a mapping in {cfg_path}"
+        )
 
     container = spec.get("container")
     if container is None:
         container = spec
     if not isinstance(container, dict):
-        raise ValueError(f"container config for {agent_name!r} must be a mapping in {cfg_path}")
+        raise ValueError(
+            f"container config for {agent_name!r} must be a mapping in {cfg_path}"
+        )
 
     docker: Dict[str, Any] = {}
     _copy_non_empty(container, docker, "workdir")
@@ -516,10 +765,14 @@ def _normalize_agent_start_docker(agent_name: Any, spec: Any, cfg_path: Path) ->
     if "env" in container:
         env = container.get("env") or {}
         if not isinstance(env, dict):
-            raise ValueError(f"container.env for {agent_name!r} must be a mapping in {cfg_path}")
+            raise ValueError(
+                f"container.env for {agent_name!r} must be a mapping in {cfg_path}"
+            )
         docker["env"] = {str(key): str(value) for key, value in env.items()}
 
-    runner_entrypoint = _normalize_runner_entrypoint(container.get("runner_entrypoint"), cfg_path)
+    runner_entrypoint = _normalize_runner_entrypoint(
+        container.get("runner_entrypoint"), cfg_path
+    )
     if runner_entrypoint:
         docker["runner_entrypoint"] = runner_entrypoint
         entrypoint_command = str(runner_entrypoint.get("command") or "").strip()
@@ -537,12 +790,16 @@ def _normalize_agent_start_docker(agent_name: Any, spec: Any, cfg_path: Path) ->
     if isinstance(mounts, (str, dict)):
         mounts = [mounts]
     if not isinstance(mounts, list):
-        raise ValueError(f"container.mounts for {agent_name!r} must be a list in {cfg_path}")
+        raise ValueError(
+            f"container.mounts for {agent_name!r} must be a list in {cfg_path}"
+        )
     normalized_mounts = [_normalize_mount(mount, cfg_path) for mount in mounts]
     _resolve_relative_mount_references(docker, mounts, normalized_mounts)
     runner_mount = _mount_from_runner_entrypoint(runner_entrypoint)
     if runner_mount and not install_runner_script:
-        _append_mount_if_missing(normalized_mounts, runner_mount, agent_name=agent_name, cfg_path=cfg_path)
+        _append_mount_if_missing(
+            normalized_mounts, runner_mount, agent_name=agent_name, cfg_path=cfg_path
+        )
     docker["volumes"] = normalized_mounts
 
     extra_args = container.get("extra_args", []) or []
@@ -551,7 +808,9 @@ def _normalize_agent_start_docker(agent_name: Any, spec: Any, cfg_path: Path) ->
     elif isinstance(extra_args, list):
         docker["extra_args"] = [str(item) for item in extra_args]
     else:
-        raise ValueError(f"container.extra_args for {agent_name!r} must be a string or list in {cfg_path}")
+        raise ValueError(
+            f"container.extra_args for {agent_name!r} must be a string or list in {cfg_path}"
+        )
 
     docker["install_runner_script"] = install_runner_script
     if install_runner_script and runner_entrypoint:
@@ -572,13 +831,19 @@ def _normalize_agent_start_docker(agent_name: Any, spec: Any, cfg_path: Path) ->
     return docker
 
 
-def _normalize_agent_start_rjob(agent_name: Any, spec: Any, cfg_path: Path) -> Dict[str, Any]:
+def _normalize_agent_start_rjob(
+    agent_name: Any, spec: Any, cfg_path: Path
+) -> Dict[str, Any]:
     if not isinstance(spec, dict):
-        raise ValueError(f"agent start config for {agent_name!r} must be a mapping in {cfg_path}")
+        raise ValueError(
+            f"agent start config for {agent_name!r} must be a mapping in {cfg_path}"
+        )
 
     rjob_raw = spec.get("rjob", {}) or {}
     if not isinstance(rjob_raw, dict):
-        raise ValueError(f"rjob config for {agent_name!r} must be a mapping in {cfg_path}")
+        raise ValueError(
+            f"rjob config for {agent_name!r} must be a mapping in {cfg_path}"
+        )
 
     rjob: Dict[str, Any] = {}
     for key in (
@@ -599,6 +864,7 @@ def _normalize_agent_start_rjob(agent_name: Any, spec: Any, cfg_path: Path) -> D
         "max_running_duration",
         "embed_python_bin",
         "python_bin",
+        "runtime_image_cache_dir",
     ):
         _copy_non_empty(rjob_raw, rjob, key)
 
@@ -616,6 +882,8 @@ def _normalize_agent_start_rjob(agent_name: Any, spec: Any, cfg_path: Path) -> D
         "share_host_shm",
         "privileged",
         "daemon",
+        "runtime_image_cache_cleanup",
+        "runtime_image_cache_batch",
     ):
         if key in rjob_raw:
             rjob[key] = bool(rjob_raw.get(key))
@@ -623,16 +891,32 @@ def _normalize_agent_start_rjob(agent_name: Any, spec: Any, cfg_path: Path) -> D
     for key in (
         "replicas",
         "poll_interval_s",
+        "starting_timeout_s",
+        "running_timeout_s",
+        "cleanup_timeout_s",
+        "cleanup_poll_interval_s",
         "resume_cleanup_timeout_s",
         "resume_cleanup_poll_interval_s",
         "termination_grace_period_seconds",
         "local_storage_in_mb",
+        "runtime_image_cache_pull_retries",
+        "runtime_image_cache_wait_timeout_s",
     ):
         if key in rjob_raw and rjob_raw.get(key) is not None:
             value = rjob_raw.get(key)
             rjob[key] = (
                 float(value)
-                if key in {"poll_interval_s", "resume_cleanup_timeout_s", "resume_cleanup_poll_interval_s"}
+                if key
+                in {
+                    "poll_interval_s",
+                    "starting_timeout_s",
+                    "running_timeout_s",
+                    "cleanup_timeout_s",
+                    "cleanup_poll_interval_s",
+                    "resume_cleanup_timeout_s",
+                    "resume_cleanup_poll_interval_s",
+                    "runtime_image_cache_wait_timeout_s",
+                }
                 else int(value)
             )
 
@@ -640,7 +924,9 @@ def _normalize_agent_start_rjob(agent_name: Any, spec: Any, cfg_path: Path) -> D
         if key in rjob_raw:
             value = rjob_raw.get(key) or {}
             if not isinstance(value, dict):
-                raise ValueError(f"rjob.{key} for {agent_name!r} must be a mapping in {cfg_path}")
+                raise ValueError(
+                    f"rjob.{key} for {agent_name!r} must be a mapping in {cfg_path}"
+                )
             rjob[key] = {str(k): v for k, v in value.items()}
 
     for key in ("mount_config", "mount", "before_script", "depends_on"):
@@ -651,13 +937,19 @@ def _normalize_agent_start_rjob(agent_name: Any, spec: Any, cfg_path: Path) -> D
             elif isinstance(value, list):
                 rjob[key] = [str(item) for item in value]
             else:
-                raise ValueError(f"rjob.{key} for {agent_name!r} must be a string or list in {cfg_path}")
+                raise ValueError(
+                    f"rjob.{key} for {agent_name!r} must be a string or list in {cfg_path}"
+                )
 
     if "embedded_files" in rjob_raw:
         value = rjob_raw.get("embedded_files") or []
         if not isinstance(value, list):
-            raise ValueError(f"rjob.embedded_files for {agent_name!r} must be a list in {cfg_path}")
-        rjob["embedded_files"] = [_normalize_embedded_file(item, cfg_path) for item in value]
+            raise ValueError(
+                f"rjob.embedded_files for {agent_name!r} must be a list in {cfg_path}"
+            )
+        rjob["embedded_files"] = [
+            _normalize_embedded_file(item, cfg_path) for item in value
+        ]
 
     return rjob
 
@@ -673,14 +965,26 @@ def _normalize_agent_start_sandbox(
     raw = spec.get("sandbox", {}) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"sandbox config for {agent_name!r} must be a mapping in {cfg_path}")
+    raw = _canonicalize_sandbox_input(raw, context=f" for {agent_name!r} in {cfg_path}")
+    if "required_mount_paths" in raw:
+        raise ValueError(
+            f"sandbox.required_mount_paths for {agent_name!r} is not supported in {cfg_path}: "
+            "declare mounts explicitly via sandbox.volumes"
+        )
 
     sandbox: Dict[str, Any] = {}
     for key in (
-        "environment_id",
+        "domain",
+        "protocol",
+        "project",
+        "project_env",
+        "api_key",
+        "api_key_env",
         "workdir",
         "run_command",
         "result_mode",
         "gateway_base_url",
+        "result_artifact_root",
     ):
         _copy_non_empty(raw, sandbox, key)
     sandbox.setdefault("workdir", str(docker.get("workdir") or ""))
@@ -703,34 +1007,44 @@ def _normalize_agent_start_sandbox(
         raise ValueError(f"sandbox.extensions for {agent_name!r} must be a mapping in {cfg_path}")
     sandbox["extensions"] = {str(key): str(value) for key, value in extensions.items()}
 
-    for key in ("lifecycle_minutes", "command_port"):
+    # Keep supplied values raw; the backend normalizes after the global merge.
+    for key in (
+        "idle_entrypoint", "lifecycle_minutes", "command_port",
+        *_SANDBOX_TIMEOUT_KEYS,
+    ):
         if raw.get(key) is not None:
-            sandbox[key] = int(raw[key])
-    if "lifecycle_minutes" in sandbox:
-        sandbox["lifecycle_minutes"] = min(1440, max(3, sandbox["lifecycle_minutes"]))
-    if "command_port" in sandbox:
-        sandbox["command_port"] = min(65535, max(1, sandbox["command_port"]))
-    for key in ("skip_health_check", "cleanup_on_finish"):
+            sandbox[key] = raw[key]
+    for key in _SANDBOX_BOOL_KEYS:
         if key in raw:
-            sandbox[key] = _as_bool(raw[key], default=bool(_SANDBOX_DEFAULT_CONFIG[key]))
+            sandbox[key] = raw[key]
 
+    if "volumes" in raw:
+        raw_volumes = raw.get("volumes") or []
+        if not isinstance(raw_volumes, list):
+            raise ValueError(f"sandbox.volumes for {agent_name!r} must be a list in {cfg_path}")
+        sandbox["volumes"] = list(raw_volumes)
+    # Shared by Docker/RJob parsing; Sandbox's effective-config validation rejects
+    # local network overrides. Preserve even null so it cannot be silently ignored.
+    for key in ("network", "network_policy", "networkPolicy"):
+        if key in raw:
+            sandbox[key] = raw[key]
+    if "metadata" in raw:
+        value = raw.get("metadata") or {}
+        if not isinstance(value, dict):
+            raise ValueError(f"sandbox.metadata for {agent_name!r} must be a mapping in {cfg_path}")
+        sandbox["metadata"] = dict(value)
     raw_embedded = raw.get("embedded_files", []) or []
     if not isinstance(raw_embedded, list):
         raise ValueError(f"sandbox.embedded_files for {agent_name!r} must be a list in {cfg_path}")
     embedded = [_normalize_embedded_file(item, cfg_path) for item in raw_embedded]
     runner = docker.get("runner_entrypoint") or {}
+    if runner:
+        sandbox["runner_entrypoint"] = dict(runner)
     if runner.get("source") and runner.get("target"):
         runner_file = {"source": str(runner["source"]), "target": str(runner["target"])}
         if runner_file not in embedded:
             embedded.append(runner_file)
     sandbox["embedded_files"] = embedded
-
-    required_paths = raw.get("required_mount_paths", []) or []
-    if isinstance(required_paths, str):
-        required_paths = [required_paths]
-    if not isinstance(required_paths, list):
-        raise ValueError(f"sandbox.required_mount_paths for {agent_name!r} must be a list in {cfg_path}")
-    sandbox["required_mount_paths"] = [str(path) for path in required_paths]
     return sandbox
 
 
@@ -749,10 +1063,14 @@ def _normalize_runner_entrypoint(value: Any, cfg_path: Path) -> Dict[str, str]:
             return {}
         return {"command": command}
     if not isinstance(value, dict):
-        raise ValueError(f"container.runner_entrypoint must be a mapping or string in {cfg_path}")
+        raise ValueError(
+            f"container.runner_entrypoint must be a mapping or string in {cfg_path}"
+        )
 
     source = value.get("source") or value.get("hostPath") or value.get("host_path")
-    target = value.get("target") or value.get("containerPath") or value.get("container_path")
+    target = (
+        value.get("target") or value.get("containerPath") or value.get("container_path")
+    )
     command = value.get("command") or value.get("run_command")
     mode = str(value.get("mode") or "ro").strip() or "ro"
 
@@ -770,11 +1088,17 @@ def _normalize_runner_entrypoint(value: Any, cfg_path: Path) -> Dict[str, str]:
         normalized["mode"] = mode
 
     if normalized.get("source") and not normalized.get("target"):
-        raise ValueError(f"container.runner_entrypoint.source requires target in {cfg_path}")
+        raise ValueError(
+            f"container.runner_entrypoint.source requires target in {cfg_path}"
+        )
     if normalized.get("target") and not normalized.get("command"):
-        raise ValueError(f"container.runner_entrypoint.target requires command in {cfg_path}")
+        raise ValueError(
+            f"container.runner_entrypoint.target requires command in {cfg_path}"
+        )
     if not normalized.get("source") and not normalized.get("command"):
-        raise ValueError(f"container.runner_entrypoint requires source or command in {cfg_path}")
+        raise ValueError(
+            f"container.runner_entrypoint requires source or command in {cfg_path}"
+        )
     return normalized
 
 
@@ -803,10 +1127,16 @@ def _append_mount_if_missing(
         if not isinstance(existing, dict):
             continue
         existing_source = str(
-            existing.get("source") or existing.get("hostPath") or existing.get("host_path") or ""
+            existing.get("source")
+            or existing.get("hostPath")
+            or existing.get("host_path")
+            or ""
         ).strip()
         existing_target = str(
-            existing.get("target") or existing.get("containerPath") or existing.get("container_path") or ""
+            existing.get("target")
+            or existing.get("containerPath")
+            or existing.get("container_path")
+            or ""
         ).strip()
         if existing_source == source and existing_target == target:
             return
@@ -825,7 +1155,11 @@ def _normalize_mount(mount: Any, cfg_path: Path) -> Any:
         raise ValueError(f"mount entries must be strings or mappings in {cfg_path}")
 
     normalized = dict(mount)
-    source = normalized.get("source") or normalized.get("hostPath") or normalized.get("host_path")
+    source = (
+        normalized.get("source")
+        or normalized.get("hostPath")
+        or normalized.get("host_path")
+    )
     if source:
         source_path = Path(str(source)).expanduser()
         if not source_path.is_absolute():
@@ -872,7 +1206,9 @@ def _resolve_relative_mount_references(
             continue
         target = normalized_mount.get("target")
         if target is None:
-            target = normalized_mount.get("containerPath") or normalized_mount.get("container_path")
+            target = normalized_mount.get("containerPath") or normalized_mount.get(
+                "container_path"
+            )
         resolved_target = aliases.get(str(target))
         if resolved_target:
             normalized_mount["target"] = resolved_target
@@ -884,8 +1220,7 @@ def _resolve_relative_mount_references(
     env = docker.get("env")
     if isinstance(env, dict):
         docker["env"] = {
-            key: aliases.get(str(value), str(value))
-            for key, value in env.items()
+            key: aliases.get(str(value), str(value)) for key, value in env.items()
         }
 
 
@@ -893,34 +1228,46 @@ def _normalize_embedded_file(item: Any, cfg_path: Path) -> Dict[str, str]:
     if not isinstance(item, dict):
         raise ValueError(f"embedded_files entries must be mappings in {cfg_path}")
     source = item.get("source") or item.get("hostPath") or item.get("host_path")
-    target = item.get("target") or item.get("containerPath") or item.get("container_path")
+    target = (
+        item.get("target") or item.get("containerPath") or item.get("container_path")
+    )
     if not source or not target:
-        raise ValueError(f"embedded_files entries require source and target in {cfg_path}")
+        raise ValueError(
+            f"embedded_files entries require source and target in {cfg_path}"
+        )
     source_path = Path(str(source)).expanduser()
     if not source_path.is_absolute():
         source_path = (cfg_path.parent / source_path).resolve(strict=False)
     return {"source": str(source_path), "target": str(target)}
 
 
-def expand_rl_group_size(yaml_config_list: List[Dict[str, Any]], group_size: int) -> List[Dict[str, Any]]:
+def expand_rl_group_size(
+    yaml_config_list: List[Dict[str, Any]], group_size: int
+) -> List[Dict[str, Any]]:
     if int(group_size) <= 0:
         return yaml_config_list
-    # Oversample: launch more envs per prompt than group_size so the first
-    # group_size episodes to finish form a group, and long-tail episodes
-    # don't block the group. buffer_server still pops group_size at a time;
-    # the surplus stays in the bucket for the next group (or gets discarded
-    # at rollout end). Set RL_OVERSAMPLE=0 to disable.
+    # Oversample: insert more env rows per prompt than group_size so failures
+    # can be replaced. The worker stops submitting further copies once
+    # group_size samples for that group are marked finished. Copies already
+    # submitted keep running. Set RL_OVERSAMPLE=0 to disable.
     oversample = int(os.environ.get("RL_OVERSAMPLE", "0"))
     env_num = int(group_size) + oversample
     expanded = [dict(item) for item in yaml_config_list]
     for item in expanded:
         item["env_num"] = env_num
-    log.debug("Override agent parallelism env_num=%d (group_size=%d + oversample=%d) for %d config(s)",
-              env_num, int(group_size), oversample, len(expanded))
+    log.debug(
+        "Override agent parallelism env_num=%d (group_size=%d + oversample=%d) for %d config(s)",
+        env_num,
+        int(group_size),
+        oversample,
+        len(expanded),
+    )
     return expanded
 
 
-def expand_rl_epoch(yaml_config_list: List[Dict[str, Any]], epoch: int) -> List[Dict[str, Any]]:
+def expand_rl_epoch(
+    yaml_config_list: List[Dict[str, Any]], epoch: int
+) -> List[Dict[str, Any]]:
     epoch = max(1, int(epoch))
     if epoch <= 1:
         return yaml_config_list
@@ -933,7 +1280,12 @@ def expand_rl_epoch(yaml_config_list: List[Dict[str, Any]], epoch: int) -> List[
             epoch_item = dict(item)
             epoch_item["task_idx"] = item.get("task_idx", 1) + epoch_idx * num_tasks
             expanded.append(epoch_item)
-    log.debug("rl_epoch=%d: expanded %d configs to %d configs", epoch, num_tasks, len(expanded))
+    log.debug(
+        "rl_epoch=%d: expanded %d configs to %d configs",
+        epoch,
+        num_tasks,
+        len(expanded),
+    )
     return expanded
 
 
@@ -978,13 +1330,19 @@ def _validate_gateway_route_key(model: str, *, arg_name: str = "--llm-model") ->
     try:
         from gateway.config import load_gateway_config
     except Exception:
-        log.debug("gateway config module is unavailable; skip route-key validation", exc_info=True)
+        log.debug(
+            "gateway config module is unavailable; skip route-key validation",
+            exc_info=True,
+        )
         return
 
     try:
         gateway_cfg = load_gateway_config(gateway_config_path)
     except Exception:
-        log.debug("gateway config could not be loaded; skip route-key validation", exc_info=True)
+        log.debug(
+            "gateway config could not be loaded; skip route-key validation",
+            exc_info=True,
+        )
         return
 
     routes = gateway_cfg.llm_routes or {}

@@ -21,7 +21,10 @@ import unittest
 _LOG_ROOT = tempfile.mkdtemp(prefix="safactory-test-")
 os.environ.setdefault("AIEVOBOX_ROOT", _LOG_ROOT)
 
-from rl.buffer_server import _assistant_message_from_stored_response  # noqa: E402
+from rl.buffer_server import (  # noqa: E402
+    _assistant_message_from_stored_response,
+    _build_item_from_row,
+)
 
 # The text sglang /generate returns, which rl/llm_proxy.py uses both as the mask
 # builder's tree key and as choices[0].message.content of the response it builds.
@@ -104,6 +107,60 @@ class StoredResponseRebuildTest(unittest.TestCase):
         self.assertNotIn("chatcmpl", rebuilt["content"])
         self.assertNotIn("choices", rebuilt["content"])
 
+    def test_responses_row_is_canonicalized_for_training_replay(self) -> None:
+        request = {
+            "instructions": "Be concise.",
+            "input": [
+                {"role": "user", "content": "List files"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_old",
+                    "name": "shell",
+                    "arguments": '{"command":"pwd"}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_old",
+                    "output": "/repo",
+                },
+            ],
+        }
+        response = {
+            "object": "response",
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_new",
+                    "name": "shell",
+                    "arguments": '{"command":"ls"}',
+                }
+            ],
+            "metadata": {"weight_version": 3},
+        }
+        item = _build_item_from_row(
+            {
+                "session_id": "session-1",
+                "group_id": "group-1",
+                "step_id": 2,
+                "messages": "[]",
+                "request": json.dumps(request),
+                "response": json.dumps(response),
+                "reward": 1,
+                "meta_json": json.dumps(
+                    {"endpoint": "responses", "weight_version": 3}
+                ),
+            }
+        )
+
+        self.assertEqual(item["messages"][0], {"role": "system", "content": "Be concise."})
+        self.assertEqual(item["messages"][1], {"role": "user", "content": "List files"})
+        self.assertEqual(item["messages"][3], {"role": "tool", "content": "/repo"})
+        self.assertEqual(
+            item["messages"][-1]["tool_calls"][0]["function"],
+            {"name": "shell", "arguments": {"command": "ls"}},
+        )
+        self.assertEqual(item["extra_info"]["weight_version"], 3)
+
 
 class MaskBuilderShapeContractTest(unittest.TestCase):
     """Which assistant shapes the mask builder's prefix match accepts."""
@@ -148,6 +205,63 @@ class MaskBuilderShapeContractTest(unittest.TestCase):
     def test_raw_envelope_does_not_match(self) -> None:
         candidate = {"role": "assistant", "content": _llm_proxy_response()}
         self.assertFalse(self.builder._message_matches(self.node, candidate))
+
+    def test_gateway_tool_call_index_matches_the_generated_turn(self) -> None:
+        """Gateway SSE reassembly adds index; arguments stay a JSON string.
+
+        The in-memory tree from parse_tool_calls has neither. That is the same
+        generate, so the prefix match must succeed.
+        """
+        tree = {
+            "role": "assistant",
+            "content": "I'll run it.",
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": {"command": "ls"}},
+                }
+            ],
+        }
+        rebuilt = {
+            "role": "assistant",
+            "content": "I'll run it.",
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": '{"command": "ls"}'},
+                }
+            ],
+        }
+        self.assertTrue(self.builder._message_matches(tree, rebuilt))
+
+    def test_different_tool_call_still_breaks_the_match(self) -> None:
+        tree = {
+            "role": "assistant",
+            "content": "I'll run it.",
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": {"command": "ls"}},
+                }
+            ],
+        }
+        other = {
+            "role": "assistant",
+            "content": "I'll run it.",
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": {"command": "pwd"}},
+                }
+            ],
+        }
+        self.assertFalse(self.builder._message_matches(tree, other))
 
 
 if __name__ == "__main__":

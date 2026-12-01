@@ -17,7 +17,7 @@ Safactory 只保留环境内的 Python 规则评测。开启评测后，系统�
 5. Safactory 把分数写回轨迹的 `reward` / `step_reward`。
 6. 评测结束后释放 runtime 资源。
 
-Docker、RJob 和 Sandbox 使用相同流程。
+Docker 和 RJob 使用相同流程。
 
 启动示例：
 

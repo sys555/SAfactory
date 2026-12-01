@@ -17,7 +17,7 @@ The default agent root is `env`. For an environment named `mybench`, the file mu
 5. Safactory writes the score back to trajectory `reward` / `step_reward` fields.
 6. The runtime resource is released after evaluation.
 
-Docker, RJob, and Sandbox use the same flow.
+Docker and RJob use the same flow.
 
 Example:
 

@@ -38,3 +38,13 @@ class EpisodeRunnerDispatcher:
             *[runner.close() for runner in self._runners.values()],
             return_exceptions=True,
         )
+
+    async def finish_image_batch(self, batch_id: str) -> None:
+        runner = self._runners.get("rjob")
+        if runner is not None:
+            await runner.finish_image_batch(batch_id)
+
+    async def image_batch_member_done(self, lease: SimulationAgentLease, job_id: str) -> None:
+        runner = self._runners.get("rjob")
+        if runner is not None:
+            runner.image_batch_member_done(lease, job_id)

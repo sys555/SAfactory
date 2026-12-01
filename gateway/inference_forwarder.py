@@ -14,6 +14,12 @@ import aiohttp
 
 from gateway.admission_control import AdmissionRejected
 from gateway.config import GatewayConfig
+from gateway.gemini_openai_adapter import (
+    GeminiSSEClientResponse,
+    gemini_request_to_openai,
+    is_model_not_supported_404,
+    openai_response_to_gemini,
+)
 from gateway.llm_router import LLMRouteTarget, LLMRouteUnavailableError, ModelNotFoundError
 from gateway.session_resolver import SessionResolutionError
 
@@ -24,6 +30,13 @@ _ANTHROPIC_CLIENT_HEADERS = {
     "anthropic-version",
     "user-agent",
     "x-app",
+}
+_GEMINI_CLIENT_HEADERS = {
+    "accept",
+    "user-agent",
+    "x-goog-api-client",
+    "x-goog-request-params",
+    "x-goog-user-project",
 }
 _INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 
@@ -143,6 +156,55 @@ class InferenceForwarder:
     ) -> ForwardResult:
         return await self._forward_json(target, "messages/count_tokens", payload, headers)
 
+    async def forward_gemini_native(
+        self,
+        target: LLMRouteTarget,
+        endpoint: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        query_string: str | None = None,
+    ) -> ForwardResult:
+        operation = endpoint.rsplit(":", 1)[-1]
+        try:
+            return await self._forward_json(
+                target,
+                endpoint,
+                payload,
+                headers,
+                query_string=query_string,
+                base_url=self._gemini_base_url(target.base_url),
+            )
+        except UpstreamHTTPError as exc:
+            if not is_model_not_supported_404(exc.status_code, exc.body):
+                raise
+            log.info(
+                "Gemini native model unsupported; using OpenAI chat fallback: "
+                "route_model=%s operation=%s",
+                target.route_model,
+                operation,
+            )
+            fallback = await self._forward_json(
+                target,
+                "chat/completions",
+                gemini_request_to_openai(
+                    payload,
+                    model=target.route_model,
+                    operation=operation,
+                ),
+                self.build_upstream_headers(target),
+            )
+            return ForwardResult(
+                body=openai_response_to_gemini(
+                    fallback.body,
+                    operation=operation,
+                ),
+                status_code=fallback.status_code,
+                headers=fallback.headers,
+                upstream_latency_ms=(exc.upstream_latency_ms or 0.0)
+                + fallback.upstream_latency_ms,
+            )
+
     async def open_chat_stream(
         self,
         target: LLMRouteTarget,
@@ -175,6 +237,53 @@ class InferenceForwarder:
             query_string=query_string,
         )
 
+    async def open_gemini_native_stream(
+        self,
+        target: LLMRouteTarget,
+        endpoint: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        query_string: str | None = None,
+    ) -> StreamForwardContext:
+        operation = endpoint.rsplit(":", 1)[-1]
+        try:
+            return await self._open_stream(
+                target,
+                endpoint,
+                payload,
+                headers,
+                query_string=query_string,
+                base_url=self._gemini_base_url(target.base_url),
+            )
+        except UpstreamHTTPError as exc:
+            if not is_model_not_supported_404(exc.status_code, exc.body):
+                raise
+            log.info(
+                "Gemini native stream model unsupported; using OpenAI chat fallback: "
+                "route_model=%s operation=%s",
+                target.route_model,
+                operation,
+            )
+            fallback = await self._open_stream(
+                target,
+                "chat/completions",
+                gemini_request_to_openai(
+                    payload,
+                    model=target.route_model,
+                    operation=operation,
+                ),
+                self.build_upstream_headers(target),
+            )
+            return StreamForwardContext(
+                response=GeminiSSEClientResponse(fallback.response),
+                status_code=fallback.status_code,
+                headers={**fallback.headers, "content-type": "text/event-stream"},
+                upstream_latency_ms=(exc.upstream_latency_ms or 0.0)
+                + fallback.upstream_latency_ms,
+                upstream_started_perf=fallback.upstream_started_perf,
+            )
+
     async def _forward_json(
         self,
         target: LLMRouteTarget,
@@ -183,9 +292,10 @@ class InferenceForwarder:
         headers: dict[str, str],
         *,
         query_string: str | None = None,
+        base_url: str | None = None,
     ) -> ForwardResult:
         started = time.perf_counter()
-        url = self._url(target, endpoint, query_string=query_string)
+        url = self._url(target, endpoint, query_string=query_string, base_url=base_url)
         log.debug(
             "Gateway forwarder json POST begin: route_model=%s endpoint=%s url=%s proxy=%s",
             target.route_model,
@@ -261,9 +371,10 @@ class InferenceForwarder:
         headers: dict[str, str],
         *,
         query_string: str | None = None,
+        base_url: str | None = None,
     ) -> StreamForwardContext:
         started = time.perf_counter()
-        url = self._url(target, endpoint, query_string=query_string)
+        url = self._url(target, endpoint, query_string=query_string, base_url=base_url)
         log.debug(
             "Gateway forwarder stream POST begin: route_model=%s endpoint=%s url=%s proxy=%s",
             target.route_model,
@@ -348,6 +459,8 @@ class InferenceForwarder:
         # Plain OpenAI-compatible upstreams ignore the unknown header.
         if session_id:
             headers["X-Safactory-Session-Id"] = session_id
+            if target.route_model == "glm-5.3-3a":
+                headers["X-Session-Affinity"] = session_id
         return headers
 
     def build_anthropic_headers(
@@ -389,10 +502,29 @@ class InferenceForwarder:
                 headers["x-api-key"] = target.api_key
         if session_id:
             headers["X-Safactory-Session-Id"] = session_id
+            if target.route_model == "glm-5.3-3a":
+                headers["X-Session-Affinity"] = session_id
         if request_id:
             headers["X-Safactory-Request-Id"] = request_id
         if llm_step_index is not None:
             headers["X-Safactory-Step-Index"] = str(llm_step_index)
+        return headers
+
+    def build_gemini_headers(
+        self,
+        target: LLMRouteTarget,
+        inbound_headers: Any,
+    ) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if inbound_headers is not None:
+            for name, value in inbound_headers.items():
+                normalized_name = str(name).lower()
+                if normalized_name in _GEMINI_CLIENT_HEADERS:
+                    headers[normalized_name] = str(value)
+        if target.api_key:
+            # Never forward the arena principal supplied by Gemini CLI. The
+            # Gateway route owns the actual provider credential.
+            headers["x-goog-api-key"] = target.api_key
         return headers
 
     def normalize_error(self, exc: Exception) -> tuple[int, dict[str, Any]]:
@@ -471,11 +603,18 @@ class InferenceForwarder:
         endpoint: str,
         *,
         query_string: str | None = None,
+        base_url: str | None = None,
     ) -> str:
-        url = f"{target.base_url.rstrip('/')}/{endpoint}"
+        url = f"{(base_url or target.base_url).rstrip('/')}/{endpoint}"
         if query_string:
             url = f"{url}?{query_string.lstrip('?')}"
         return url
+
+    @staticmethod
+    def _gemini_base_url(base_url: str) -> str:
+        """Return the provider root used by Gemini's native v1beta API."""
+        root = base_url.rstrip("/")
+        return root[:-3] if root.endswith("/v1") else root
 
     @staticmethod
     def _parse_bytes_body(body: bytes) -> Any:

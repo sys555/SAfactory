@@ -7,7 +7,7 @@ import logging
 import os
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Set, Union
+from typing import Any, Collection, Dict, List, Set, Union
 
 from .load_yaml import load_yaml_configs
 
@@ -15,6 +15,7 @@ log = logging.getLogger("yaml_aggregator")
 
 _insert_tasks: Set[asyncio.Task] = set()
 _job_db_processing_done: Dict[str, bool] = {}
+_SQLITE_DELETE_BATCH_SIZE = 500
 
 
 def set_job_db_processing_done(job_id: str, done: bool) -> None:
@@ -129,6 +130,7 @@ async def sync_configs_to_db(
     *,
     rebuild_table: bool = False,
     resume: bool = False,
+    skip_group_ids: Collection[str] = (),
 ) -> None:
     """Synchronize configs without leaking a connection or backend client."""
     if storage_type not in {"sqlite", "cloud"}:
@@ -152,10 +154,16 @@ async def sync_configs_to_db(
                 if row.get("env_id")
             ]
             if unfinished_ids:
-                await data_manager.delete_session_step_rows(
-                    job_id=job_id,
-                    session_ids=unfinished_ids,
+                delete_batch_size = (
+                    _SQLITE_DELETE_BATCH_SIZE
+                    if storage_type == "sqlite"
+                    else len(unfinished_ids)
                 )
+                for index in range(0, len(unfinished_ids), delete_batch_size):
+                    await data_manager.delete_session_step_rows(
+                        job_id=job_id,
+                        session_ids=unfinished_ids[index:index + delete_batch_size],
+                    )
             set_job_db_processing_done(job_id, True)
             log.info("Resuming existing job_id=%s; finished environments will be skipped", job_id)
             return
@@ -167,7 +175,11 @@ async def sync_configs_to_db(
         if existing:
             await data_manager.delete_job_rows(job_id)
 
-        rows = _expand_environment_rows(job_id, yaml_configs)
+        rows = _expand_environment_rows(
+            job_id,
+            yaml_configs,
+            skip_group_ids=skip_group_ids,
+        )
         startup_count = max(0, int(startup_submit_count))
         followup_batch = max(1, int(followup_submit_batch))
         first_batch = rows[:startup_count]
@@ -193,8 +205,19 @@ async def sync_configs_to_db(
         raise
 
 
-def _expand_environment_rows(job_id: str, yaml_configs: List[Dict]) -> List[Dict[str, Any]]:
+def _expand_environment_rows(
+    job_id: str,
+    yaml_configs: List[Dict],
+    *,
+    skip_group_ids: Collection[str] = (),
+) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
+    excluded = {
+        str(group_id).strip()
+        for group_id in skip_group_ids
+        if str(group_id).strip()
+    }
+    skipped_configs = 0
     for config in yaml_configs:
         env_name = str(config["env_name"]).strip()
         env_params = config.get("env_params") or {}
@@ -206,6 +229,9 @@ def _expand_environment_rows(job_id: str, yaml_configs: List[Dict]) -> List[Dict
                 f"env_num must be a positive integer, got {env_num!r} for env '{env_name}'"
             )
         group_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"{env_name}:{task_idx}"))
+        if group_id in excluded:
+            skipped_configs += 1
+            continue
         for _ in range(env_num):
             rows.append({
                 "job_id": job_id,
@@ -215,4 +241,11 @@ def _expand_environment_rows(job_id: str, yaml_configs: List[Dict]) -> List[Dict
                 "image": str(image),
                 "group_id": group_id,
             })
+    if excluded:
+        log.info(
+            "Skipped %d/%d environment configs from completed rollout groups; rows_to_schedule=%d",
+            skipped_configs,
+            len(yaml_configs),
+            len(rows),
+        )
     return rows

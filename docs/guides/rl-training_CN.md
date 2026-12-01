@@ -176,7 +176,7 @@ Launcher 和数据：
 | 变量 | 用作 | 说明 |
 |------|------|------|
 | `AIEVOBOX_ROOT` | launcher 路径和 Python path | SAfactory 仓库根目录。 |
-| `AIEVOBOX_MODE` | `--mode` | `docker`、`rjob` 或 `sandbox`。 |
+| `AIEVOBOX_MODE` | `--mode` | `docker` 或 `rjob`。 |
 | `STORAGE_TYPE` | `--storage-type` | `sqlite` 或 `cloud`。 |
 | `AIEVOBOX_DB_URL` | `--db-path` | Launcher、Gateway 和 Buffer Server 使用的 SQLite URI。 |
 | `AIEVOBOX_AGENT_CONFIG` | `--agent-config` | 单个 v2 agent config YAML。 |

@@ -14,6 +14,8 @@ import numpy as np
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
+from urllib.request import Request as URLRequest, urlopen
 
 # Add rl directory to path for utils import
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +24,15 @@ if _SCRIPT_DIR not in sys.path:
 
 from utils import get_env
 import gateway_autostart
+from process_control import stop_process_gracefully
+from responses_adapter import (
+    ResponsesProtocolError,
+    stored_step_messages,
+)
+from rollout_groups import accumulate_group_batch
+from rollout_ids import launcher_skip_group_args, normalize_group_ids
+from rollout_activity import read_rollout_activity
+from rollout_progress import RolloutProgress, checkpoint_path, database_identity
 from timing_log import emit as timing_emit
 
 import uvicorn
@@ -56,20 +67,20 @@ logger.setLevel(logging.DEBUG)
 
 # File handler with rotation
 file_handler = RotatingFileHandler(
-    LOG_FILE, maxBytes=50*1024*1024, backupCount=5, encoding="utf-8"
+    LOG_FILE, maxBytes=50 * 1024 * 1024, backupCount=5, encoding="utf-8"
 )
 file_handler.setLevel(logging.DEBUG)
-file_handler.setFormatter(logging.Formatter(
-    "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-))
+file_handler.setFormatter(
+    logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+)
 logger.addHandler(file_handler)
 
 # Console handler
 console_handler = logging.StreamHandler()
 console_handler.setLevel(logging.INFO)
-console_handler.setFormatter(logging.Formatter(
-    "%(asctime)s [%(levelname)s] %(message)s"
-))
+console_handler.setFormatter(
+    logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+)
 logger.addHandler(console_handler)
 
 logger.info(f"Buffer Server logging to: {LOG_FILE}")
@@ -78,6 +89,9 @@ app = FastAPI(title="Rollout Buffer Server", debug=True)
 
 # Track subprocesses
 aievobox_process: Optional[subprocess.Popen] = None
+LAUNCHER_STOP_TIMEOUT_S = float(
+    os.environ.get("AIEVOBOX_LAUNCHER_STOP_TIMEOUT_S", "120") or 120
+)
 
 # Ensure the auto-started gateway is torn down when buffer_server exits.
 atexit.register(gateway_autostart.stop)
@@ -85,13 +99,10 @@ atexit.register(gateway_autostart.stop)
 # DataManager for querying the database
 data_manager: Optional[DataManager] = None
 
-# Env-id cursor for finished-environment fetch. Advances forward only:
-# finished=True implies all steps are already is_terminal=True, so there is no
-# late-flip window to re-scan (see list_environment_rows + list_terminal_steps_for_sessions).
-last_env_cursor: int = 0
-
-# Pending items by instance_id (for grouping)
-pending_items_by_instance: Dict[str, List[Dict[str, Any]]] = {}
+progress: Optional[RolloutProgress] = None
+inflight_batch: Optional["BufferResponse"] = None
+inflight_group_ids: set[str] = set()
+buffer_lock = asyncio.Lock()
 
 # Group size (set by /start_rollout)
 group_size: int = 1
@@ -110,6 +121,10 @@ class BufferResponse(BaseModel):
     data: Optional[Dict[str, Any]] = None
 
 
+class BatchAck(BaseModel):
+    batch_id: str
+
+
 def _parse_timestamp(ts: Optional[str]) -> Optional[float]:
     """Parse timestamp string to float."""
     if not ts:
@@ -124,12 +139,104 @@ def _parse_timestamp(ts: Optional[str]) -> Optional[float]:
 
 
 def _required_gateway_base_url() -> str:
-    gateway_base_url = str(os.environ.get("AIEVOBOX_GATEWAY_BASE_URL") or "").strip().rstrip("/")
+    gateway_base_url = (
+        str(os.environ.get("AIEVOBOX_GATEWAY_BASE_URL") or "").strip().rstrip("/")
+    )
     if not gateway_base_url:
         raise RuntimeError(
             "AIEVOBOX_GATEWAY_BASE_URL is required; the llm_proxy cannot be used as a gateway"
         )
     return gateway_base_url
+
+
+def wait_for_public_gateway(gateway_base_url: str) -> None:
+    """Wait until the public route reaches this exact Gateway process."""
+    timeout_s = float(
+        os.environ.get("AIEVOBOX_PUBLIC_GATEWAY_READY_TIMEOUT_S", "0") or 0
+    )
+    if timeout_s <= 0:
+        return
+
+    expected_instance_id = str(
+        os.environ.get("SAFACTORY_GATEWAY_INSTANCE_ID") or ""
+    ).strip()
+    if not expected_instance_id:
+        raise RuntimeError(
+            "SAFACTORY_GATEWAY_INSTANCE_ID is required when public Gateway waiting is enabled"
+        )
+
+    parsed = urlsplit(gateway_base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise RuntimeError(f"invalid public Gateway URL: {gateway_base_url!r}")
+    ready_url = f"{parsed.scheme}://{parsed.netloc}/readyz"
+    poll_s = max(
+        0.1,
+        float(os.environ.get("AIEVOBOX_PUBLIC_GATEWAY_POLL_INTERVAL_S", "5") or 5),
+    )
+    deadline = time.monotonic() + timeout_s
+    next_log_at = 0.0
+    last_error = "no response"
+
+    while True:
+        try:
+            probe_url = f"{ready_url}?probe={uuid.uuid4().hex}"
+            probe = URLRequest(probe_url, headers={"Cache-Control": "no-cache"})
+            with urlopen(probe, timeout=min(5.0, max(1.0, poll_s))) as response:
+                body = response.read().decode("utf-8", errors="replace")
+                payload = json.loads(body)
+                actual_instance_id = str(payload.get("instance_id") or "").strip()
+                if response.status == 200 and actual_instance_id == expected_instance_id:
+                    logger.info(
+                        "Public Gateway route verified: %s instance_id=%s",
+                        ready_url,
+                        expected_instance_id,
+                    )
+                    return
+                last_error = (
+                    f"status={response.status} instance_id={actual_instance_id or '<missing>'}"
+                )
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+
+        now = time.monotonic()
+        if now >= deadline:
+            raise RuntimeError(
+                "public Gateway route did not reach this rank 0 Gateway within "
+                f"{timeout_s:.0f}s: url={ready_url} expected_instance_id="
+                f"{expected_instance_id} last_error={last_error}"
+            )
+        if now >= next_log_at:
+            logger.info(
+                "Waiting for public Gateway binding: url=%s expected_instance_id=%s "
+                "last_error=%s",
+                ready_url,
+                expected_instance_id,
+                last_error,
+            )
+            next_log_at = now + 30.0
+        time.sleep(min(poll_s, max(0.0, deadline - now)))
+
+
+def launcher_runtime_args(mode: str) -> List[str]:
+    """Return mode-specific and capacity arguments for ``launcher.py``."""
+    normalized_mode = str(mode or "docker").strip().lower()
+    args: List[str] = []
+    if normalized_mode == "rjob":
+        rjob_config = str(get_env("AIEVOBOX_RJOB_CONFIG") or "").strip()
+        if rjob_config:
+            args.extend(["--rjob-config", rjob_config])
+    elif normalized_mode == "sandbox":
+        sandbox_config = str(get_env("AIEVOBOX_SANDBOX_CONFIG") or "").strip()
+        if sandbox_config:
+            args.extend(["--sandbox-config", sandbox_config])
+
+    pool_multiplier = str(get_env("AIEVOBOX_POOL_MULTIPLIER") or "").strip()
+    if pool_multiplier:
+        args.extend(["--multiplier", pool_multiplier])
+    max_workers = str(get_env("AIEVOBOX_MAX_WORKERS") or "").strip()
+    if max_workers:
+        args.extend(["--max-workers", max_workers])
+    return args
 
 
 def _assistant_message_from_stored_response(response: Any) -> Optional[Dict[str, Any]]:
@@ -175,6 +282,15 @@ def _assistant_message_from_stored_response(response: Any) -> Optional[Dict[str,
     return None
 
 
+def _responses_messages_from_stored_step(
+    row: Dict[str, Any], fallback_messages: Any
+) -> List[Dict[str, Any]]:
+    """Rebuild canonical chat messages from a persisted Responses API step."""
+    return stored_step_messages(
+        row.get("request"), row.get("response"), fallback_messages
+    )
+
+
 def _build_item_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
     """Convert a database row to the expected item format.
 
@@ -188,13 +304,6 @@ def _build_item_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
         base_messages = json.loads(prompt_str) if prompt_str else []
     else:
         base_messages = prompt_str
-    messages = list(base_messages or [])
-    # ``prompt`` holds the request-side history; this step's own assistant turn
-    # lives in ``response``. Relying on it reappearing in a later step's request
-    # would lose the final turn of every trajectory.
-    if assistant := _assistant_message_from_stored_response(row.get("response", "")):
-        messages.append(assistant)
-
     session_id = row.get("session_id", "")
     env_id = row.get("env_id") or session_id
     group_id = row.get("group_id", "")
@@ -202,19 +311,42 @@ def _build_item_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
     # 从 env_state / meta_json 中解析 weight_version
     weight_version = 0
     env_state_raw = row.get("env_state") or row.get("meta_json")
+    env_state: Dict[str, Any] = {}
     if env_state_raw:
         try:
-            env_state = json.loads(env_state_raw) if isinstance(env_state_raw, str) else env_state_raw
-            raw_weight_version = env_state.get("weight_version") if isinstance(env_state, dict) else None
+            env_state = (
+                json.loads(env_state_raw)
+                if isinstance(env_state_raw, str)
+                else env_state_raw
+            )
+            if not isinstance(env_state, dict):
+                env_state = {}
+            raw_weight_version = env_state.get("weight_version")
             if raw_weight_version is not None:
                 weight_version = int(raw_weight_version)
         except (TypeError, ValueError, json.JSONDecodeError):
             weight_version = 0
 
+    if env_state.get("endpoint") == "responses":
+        try:
+            messages = _responses_messages_from_stored_step(row, base_messages)
+        except ResponsesProtocolError as exc:
+            raise ValueError(f"invalid stored Responses trajectory: {exc}") from exc
+    else:
+        messages = list(base_messages or [])
+        # ``prompt`` holds the request-side history; this step's own assistant
+        # turn lives in ``response``.
+        if assistant := _assistant_message_from_stored_response(
+            row.get("response", "")
+        ):
+            messages.append(assistant)
+
     truncated = row.get("truncated", row.get("is_truncated", False))
     end_time = row.get("session_end_time") or row.get("created_at")
     extra_info = {
-        "timestamp": _parse_timestamp(end_time) or _parse_timestamp(row.get("timestamp")) or time.time(),
+        "timestamp": _parse_timestamp(end_time)
+        or _parse_timestamp(row.get("timestamp"))
+        or time.time(),
         "steps": row.get("step_id", 0),
         # 注意：finish_reason 与 truncated 不完全等价，finish_reason 仅用于训练侧标记截断状态
         "finish_reason": "length" if truncated else "stop",
@@ -235,43 +367,14 @@ def _build_item_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def fetch_new_items_from_db(limit: Optional[int] = None) -> List[Dict[str, Any]]:
-    """Fetch new completed steps using an env-id cursor (two-phase fetch).
-
-    Phase 1: discover finished environments with id > last_env_cursor.
-    Phase 2: fetch their terminal steps via list_terminal_steps_for_sessions.
-    Because mark_environment_finished is only called after all steps are
-    is_terminal=True, finished=True guarantees all training-ready steps are
-    terminal — no late-flip window, no dedup needed.
-    """
-    global data_manager, last_env_cursor
-
-    if data_manager is None:
+    """Scan new envs and retry completed envs until Slime acknowledges them."""
+    if data_manager is None or progress is None:
         return []
 
     try:
-        envs = await data_manager.list_environment_rows(
-            after_id=last_env_cursor,
-            finished=True,
-            limit=limit or 100,
-        )
+        rows = await progress.terminal_rows(data_manager, page_size=limit or 500)
     except Exception as e:
-        logger.error(f"list_environment_rows error: {e}")
-        return []
-
-    if not envs:
-        return []
-
-    env_ids = [str(e.get("env_id") or "") for e in envs if e.get("env_id")]
-    next_cursor = max(int(e.get("id") or 0) for e in envs)
-    if not env_ids:
-        if next_cursor > last_env_cursor:
-            last_env_cursor = next_cursor
-        return []
-
-    try:
-        rows = await data_manager.list_terminal_steps_for_sessions(env_ids)
-    except Exception as e:
-        logger.error(f"list_terminal_steps_for_sessions error: {e}")
+        logger.error(f"fetch finished env rows error: {e}")
         return []
 
     items = []
@@ -283,54 +386,39 @@ async def fetch_new_items_from_db(limit: Optional[int] = None) -> List[Dict[str,
             logger.error(f"Error building item from row: {e}")
             continue
 
-    if next_cursor > last_env_cursor:
-        last_env_cursor = next_cursor
-
     return items
-
-
-def accumulate_and_pop_ready_groups(new_items: List[Dict[str, Any]]) -> tuple:
-    """Accumulate items and return ready groups."""
-    global pending_items_by_instance, group_size
-
-    ready_groups = []
-    finished_instance_ids = []
-
-    # Add new items to pending
-    for item in new_items:
-        instance_id = str(item.get("instance_id", ""))
-        if not instance_id:
-            continue
-        pending_items_by_instance.setdefault(instance_id, []).append(item)
-
-    # Check for complete groups
-    to_delete = []
-    for instance_id, bucket in pending_items_by_instance.items():
-        while len(bucket) >= group_size:
-            group = bucket[:group_size]
-            del bucket[:group_size]
-            ready_groups.append((instance_id, list(group)))
-            finished_instance_ids.append(instance_id)
-        if not bucket:
-            to_delete.append(instance_id)
-
-    for k in to_delete:
-        pending_items_by_instance.pop(k, None)
-
-    return ready_groups, finished_instance_ids
 
 
 @app.post("/get_rollout_data", response_model=BufferResponse)
 async def get_rollout_data(request: Request):
-    global pending_items_by_instance
+    global inflight_batch, inflight_group_ids
+    async with buffer_lock:
+        if inflight_batch is not None:
+            return inflight_batch
+        return await _create_rollout_batch()
 
-    # Fetch new items from database and accumulate groups
+
+async def _create_rollout_batch() -> BufferResponse:
+    global inflight_batch, inflight_group_ids
+    global_batch = int(get_env("RL_GLOBAL_BATCH_SIZE") or 0)
+    if global_batch > 0 and group_size > 0 and global_batch % group_size:
+        raise ValueError("RL_GLOBAL_BATCH_SIZE must be divisible by group_size")
     new_items = await fetch_new_items_from_db(limit=None)
-    ready_groups, finished_ids = accumulate_and_pop_ready_groups(new_items)
+    ready_groups, finished_ids = accumulate_group_batch(
+        {}, new_items, group_size=group_size,
+        required_groups=global_batch // group_size if group_size else 0,
+        # Slime owns reward/version filtering and accumulates trainable groups.
+        # Return every complete group found by this scan instead of waiting for
+        # an entire global batch, which can over-collect after filtering.
+        stream_ready_groups=True,
+    ) if global_batch > 0 and group_size > 0 else ([], [])
 
-    # Log pending status
-    pending_counts = {k: len(v) for k, v in pending_items_by_instance.items()}
-    logger.info(f"new_items={len(new_items)}, ready_groups={len(ready_groups)}, pending={pending_counts}")
+    # Log durable acknowledgement status.
+    logger.info(
+        "new_items=%d, ready_groups=%d, acked_groups=%d",
+        len(new_items), len(ready_groups),
+        len(progress.acked_groups) if progress else 0,
+    )
 
     # Flatten groups to items
     ready_items = [item for _, group in ready_groups for item in group]
@@ -356,6 +444,7 @@ async def get_rollout_data(request: Request):
         max_wv = 0.0
         mean_wv = 0.0
     finished_groups = list(sorted(set(finished_ids)))
+    batch_id = uuid.uuid4().hex if ready_items else None
 
     meta_info = {
         "total_samples": total_samples,
@@ -363,6 +452,7 @@ async def get_rollout_data(request: Request):
         "finished_groups": finished_groups,
         "avg_weight_version": mean_wv,
         "max_weight_version": max_wv,
+        "batch_id": batch_id,
     }
 
     if total_samples == 0:
@@ -374,25 +464,55 @@ async def get_rollout_data(request: Request):
 
     logger.info(f"Returning {total_samples} items")
 
-    return BufferResponse(
+    response = BufferResponse(
         success=True,
         message=f"Successfully read {total_samples} items",
         data={"data": ready_items, "meta_info": meta_info},
     )
+    inflight_group_ids = {group_id for group_id, _ in ready_groups}
+    inflight_batch = response
+    return response
 
 
-async def init_data_manager(job_session: str, storage_type: str, db_url: str, restart_training: bool = False):
+@app.post("/ack_rollout_data")
+async def ack_rollout_data(ack: BatchAck):
+    global inflight_batch, inflight_group_ids
+    async with buffer_lock:
+        if progress is not None and progress.last_acked_batch == ack.batch_id:
+            return {"message": "Rollout batch already acknowledged"}
+        current = (inflight_batch.data or {}).get("meta_info", {}) if inflight_batch else {}
+        if current.get("batch_id") != ack.batch_id:
+            raise HTTPException(status_code=409, detail="Unknown rollout batch")
+        if progress is None:
+            raise HTTPException(status_code=503, detail="Rollout progress is not initialized")
+        progress.acknowledge(ack.batch_id, inflight_group_ids)
+        inflight_batch = None
+        inflight_group_ids = set()
+    return {"message": "Rollout batch acknowledged"}
+
+
+async def init_data_manager(
+    job_session: str, storage_type: str, db_url: str, restart_training: bool = False
+):
     """Initialize the DataManager for querying the database."""
-    global data_manager, last_env_cursor
-    data_manager = DataManager(job_id=job_session, storage_type=storage_type, db_url=db_url)
+    global data_manager, progress, inflight_batch, inflight_group_ids
+    data_manager = DataManager(
+        job_id=job_session, storage_type=storage_type, db_url=db_url
+    )
     await data_manager.init()
-    logger.info(f"DataManager initialized with {storage_type} DB: {db_url}, job_session: {job_session}")
-
-    # Initialize cursor based on restart_training flag
-    if restart_training:
-        envs = await data_manager.list_environment_rows(finished=True, limit=100000)
-        last_env_cursor = max((int(e.get("id") or 0) for e in envs), default=0)
-        logger.info(f"restart_training=True, initialized last_env_cursor={last_env_cursor}")
+    progress = RolloutProgress.load(
+        checkpoint_path(LOG_DIR, db_url),
+        db_url=db_url,
+        job_session=job_session,
+    )
+    if restart_training and not progress.loaded:
+        await progress.skip_existing_finished(data_manager)
+    progress.save()
+    inflight_batch = None
+    inflight_group_ids = set()
+    logger.info(
+        f"DataManager initialized with {storage_type} DB: {db_url}, job_session: {job_session}"
+    )
 
 
 def start_aievobox_process(data: dict):
@@ -401,23 +521,26 @@ def start_aievobox_process(data: dict):
     NOTE: LLM Proxy is now hosted in-process by slime_generator.
     It must already be running before this function is called.
     """
-    global aievobox_process, group_size, last_env_cursor, pending_items_by_instance, data_manager
+    global \
+        aievobox_process, \
+        group_size, \
+        data_manager
 
     # Set group size (num_repeat_per_sample)
     group_size = int(data.get("num_repeat_per_sample", 16))
 
-    # Clear state for new rollout
     restart_training = data.get("restart_training", False)
-    if restart_training:
-        pending_items_by_instance.clear()
-        logger.info("restart_training=True, cleared pending items")
-
-    # Keep a single job_session for both reader and writer process.
-    job_session = str(data.get("job_session") or uuid.uuid4().hex)
 
     # Database path
     storage_type = os.environ.get("STORAGE_TYPE", "sqlite")
     db_url = os.environ.get("AIEVOBOX_DB_URL", f"sqlite:///{AIEVOBOX_ROOT}/rl/rl.db")
+    state_path = checkpoint_path(LOG_DIR, db_url)
+    saved_session = None
+    if state_path.exists():
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        if saved.get("db_url") == db_url and saved.get("db_identity") == database_identity(db_url):
+            saved_session = saved.get("job_session")
+    job_session = str(data.get("job_session") or saved_session or uuid.uuid4().hex)
     gateway_base_url = _required_gateway_base_url()
 
     # Run async init in a new event loop (since we're in a thread)
@@ -425,7 +548,12 @@ def start_aievobox_process(data: dict):
     asyncio.set_event_loop(loop)
     try:
         loop.run_until_complete(
-            init_data_manager(job_session=job_session, storage_type=storage_type, db_url=db_url, restart_training=restart_training)
+            init_data_manager(
+                job_session=job_session,
+                storage_type=storage_type,
+                db_url=db_url,
+                restart_training=restart_training,
+            )
         )
     finally:
         loop.close()
@@ -436,12 +564,12 @@ def start_aievobox_process(data: dict):
     # Bring up the gateway before the launcher: it must front the llm_proxy and
     # the launcher validates gateway /readyz at startup. Idempotent across rollouts.
     gateway_autostart.ensure_started(aievobox_root=aievobox_root, config_dir=LOG_DIR)
+    wait_for_public_gateway(gateway_base_url)
 
     launcher_script = os.path.join(aievobox_root, "launcher.py")
     agent_root = get_env("AIEVOBOX_AGENT_ROOT") or "env"
     agent_config = os.environ.get("AIEVOBOX_AGENT_CONFIG")
     agent_start_config = os.environ.get("AIEVOBOX_AGENT_START_CONFIG")
-    rjob_config = str(get_env("AIEVOBOX_RJOB_CONFIG") or "").strip()
     # v2 docker/rjob runs need the container startup definition (env_types). When
     # not set explicitly, derive it from the agent config path:
     # env/<name>/<name>_config.yaml -> env/<name>/<name>_start.yaml.
@@ -458,14 +586,13 @@ def start_aievobox_process(data: dict):
     docker_image_archive_dir = str(
         get_env("AIEVOBOX_DOCKER_IMAGE_ARCHIVE_DIR") or ""
     ).strip()
-    docker_pull_policy = str(
-        get_env("AIEVOBOX_DOCKER_PULL_POLICY") or "never"
-    ).strip()
-    agent_start_timeout_s = str(
-        get_env("AIEVOBOX_AGENT_START_TIMEOUT_S") or ""
-    ).strip()
-    evaluation_flag = str(os.environ.get("AIEVOBOX_ENABLE_EVALUATION") or "").strip().lower()
+    docker_pull_policy = str(get_env("AIEVOBOX_DOCKER_PULL_POLICY") or "never").strip()
+    agent_start_timeout_s = str(get_env("AIEVOBOX_AGENT_START_TIMEOUT_S") or "").strip()
+    evaluation_flag = (
+        str(os.environ.get("AIEVOBOX_ENABLE_EVALUATION") or "").strip().lower()
+    )
     evaluation_enabled = evaluation_flag in {"1", "true", "yes", "on"}
+    skip_group_ids = normalize_group_ids(data.get("skip_instance_ids"))
 
     # Circuit breaker: tolerate a large batch of failures before tripping. The
     # breaker's min_samples is capped at window (simulation_worker.py), so both
@@ -479,7 +606,9 @@ def start_aievobox_process(data: dict):
     # launcher defaults (window=50, min_samples=20, consecutive=5).
     cb_window = int(get_env("AIEVOBOX_CIRCUIT_BREAKER_WINDOW") or 240)
     cb_min_samples = int(get_env("AIEVOBOX_CIRCUIT_BREAKER_MIN_SAMPLES") or 240)
-    cb_consecutive_timeouts = int(get_env("AIEVOBOX_CIRCUIT_BREAKER_CONSECUTIVE_TIMEOUTS") or 240)
+    cb_consecutive_timeouts = int(
+        get_env("AIEVOBOX_CIRCUIT_BREAKER_CONSECUTIVE_TIMEOUTS") or 240
+    )
 
     # Gateway close timeout: must exceed the gateway's drain_timeout_s (30s) or
     # the runner abandons the close before the gateway finishes draining in-flight
@@ -488,25 +617,39 @@ def start_aievobox_process(data: dict):
     gateway_close_timeout_s = float(get_env("AIEVOBOX_GATEWAY_CLOSE_TIMEOUT_S") or 45.0)
 
     cmd = [
-        "python3", launcher_script,
-        "--mode", mode,
-        *(["--rjob-config", rjob_config] if rjob_config else []),
-        "--db-path", db_url,
-        "--storage-type", storage_type,
-        "--agent-root", agent_root,
+        "python3",
+        launcher_script,
+        "--mode",
+        mode,
+        *launcher_runtime_args(mode),
+        "--db-path",
+        db_url,
+        "--storage-type",
+        storage_type,
+        "--agent-root",
+        agent_root,
         *(["--agent-config", agent_config] if agent_config else []),
         *(["--agent-start-config", agent_start_config] if agent_start_config else []),
         *(["--enable-evaluation"] if evaluation_enabled else []),
-        "--gateway-base-url", gateway_base_url,
-        "--llm-model", llm_model,
-        "--llm-temperature", str(llm_temperature),
-        "--max-steps", str(max_steps),
-        "--pool-size", str(pool_size),
-        "--job-id", job_session,
-        "--no-rebuild-table",
-        "--rl-group-size", str(group_size),
-        "--rl-epoch", str(rl_epoch),
-        "--docker-pull-policy", docker_pull_policy,
+        "--gateway-base-url",
+        gateway_base_url,
+        "--llm-model",
+        llm_model,
+        "--llm-temperature",
+        str(llm_temperature),
+        "--max-steps",
+        str(max_steps),
+        "--pool-size",
+        str(pool_size),
+        "--job-id",
+        job_session,
+        "--resume",
+        "--rl-group-size",
+        str(group_size),
+        "--rl-epoch",
+        str(rl_epoch),
+        "--docker-pull-policy",
+        docker_pull_policy,
         *(
             ["--agent-start-timeout-s", agent_start_timeout_s]
             if agent_start_timeout_s
@@ -517,11 +660,7 @@ def start_aievobox_process(data: dict):
             if docker_image_archive_dir
             else []
         ),
-        *(
-            ["--circuit-breaker-window", str(cb_window)]
-            if cb_window > 0
-            else []
-        ),
+        *(["--circuit-breaker-window", str(cb_window)] if cb_window > 0 else []),
         *(
             ["--circuit-breaker-min-samples", str(cb_min_samples)]
             if cb_min_samples > 0
@@ -532,11 +671,19 @@ def start_aievobox_process(data: dict):
             if cb_consecutive_timeouts > 0
             else []
         ),
-        "--gateway-close-timeout-s", str(gateway_close_timeout_s),
+        "--gateway-close-timeout-s",
+        str(gateway_close_timeout_s),
     ]
 
+    cmd.extend(launcher_skip_group_args(skip_group_ids))
+
     logger.info(f"Starting launcher.py: {' '.join(cmd)}")
-    logger.info(f"Config: group_size={group_size}, db_url={db_url}")
+    logger.info(
+        "Config: group_size=%s, db_url=%s, skip_group_ids=%d",
+        group_size,
+        db_url,
+        len(skip_group_ids),
+    )
     logger.info(f"Gateway base URL: {gateway_base_url}")
 
     try:
@@ -557,7 +704,9 @@ def start_aievobox_process(data: dict):
             group_size=group_size,
             max_steps=max_steps,
             rollout_num_gpus=int(get_env("ROLLOUT_NUM_GPUS") or 0),
-            rollout_num_gpus_per_engine=int(get_env("ROLLOUT_NUM_GPUS_PER_ENGINE") or 0),
+            rollout_num_gpus_per_engine=int(
+                get_env("ROLLOUT_NUM_GPUS_PER_ENGINE") or 0
+            ),
             num_gpus=int(get_env("NUM_GPUS") or 0),
             actor_num_gpus_per_node=int(get_env("ACTOR_NUM_GPUS_PER_NODE") or 0),
             global_batch_size=int(get_env("RL_GLOBAL_BATCH_SIZE") or 0),
@@ -593,7 +742,9 @@ async def start_rollout(request: Request):
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     # Start AIEvoBox in a background thread
-    thread = threading.Thread(target=start_aievobox_process, args=(payload,), daemon=True)
+    thread = threading.Thread(
+        target=start_aievobox_process, args=(payload,), daemon=True
+    )
     thread.start()
 
     return {"message": "Rollout started"}
@@ -601,81 +752,86 @@ async def start_rollout(request: Request):
 
 @app.post("/stop_rollout")
 async def stop_rollout():
-    """Kill the AIEvoBox launcher process to stop all envs.
+    """Gracefully stop the AIEvoBox launcher and its active environments.
 
     Called by slime_generator after collecting enough rollout data,
-    before the training step begins. This ensures no envs are still
-    sending LLM requests to SGLang, so flush_cache can succeed immediately.
+    before the training step begins. SIGTERM lets launcher.py cancel its
+    workers and delete their remote RJobs before the process exits. SIGKILL is
+    reserved for a bounded-time fallback when graceful shutdown gets stuck.
     """
     global aievobox_process
 
     if aievobox_process is None or aievobox_process.poll() is not None:
         logger.info("[stop_rollout] AIEvoBox not running, nothing to stop")
+        aievobox_process = None
         return {"message": "AIEvoBox not running"}
 
-    pid = aievobox_process.pid
-    logger.info(f"[stop_rollout] Killing AIEvoBox process tree (pid={pid})")
+    process = aievobox_process
+    pid = process.pid
+    timeout_s = max(1.0, LAUNCHER_STOP_TIMEOUT_S)
+    logger.info(
+        "[stop_rollout] Gracefully stopping AIEvoBox launcher "
+        f"(pid={pid}, timeout={timeout_s:.1f}s)"
+    )
 
     try:
-        import signal
-        import os
-        import subprocess
-
-        # Kill only the launcher.py process and its children, NOT the entire
-        # process group (which would also kill the buffer server itself).
-        # Use ps to find all descendant PIDs, then kill them individually.
-        try:
-            # Find all child/descendant processes of the launcher
-            result = subprocess.run(
-                ["ps", "--ppid", str(pid), "-o", "pid=", "--no-header"],
-                capture_output=True, text=True, timeout=5,
+        graceful = await stop_process_gracefully(process, timeout_s=timeout_s)
+        if graceful:
+            logger.info(
+                "[stop_rollout] AIEvoBox launcher exited gracefully: pid=%s", pid
             )
-            child_pids = [int(p.strip()) for p in result.stdout.split() if p.strip()]
-
-            # Recursively find grandchildren
-            all_pids = list(child_pids)
-            for child_pid in child_pids:
-                try:
-                    result2 = subprocess.run(
-                        ["ps", "--ppid", str(child_pid), "-o", "pid=", "--no-header"],
-                        capture_output=True, text=True, timeout=5,
-                    )
-                    all_pids.extend(int(p.strip()) for p in result2.stdout.split() if p.strip())
-                except Exception:
-                    pass
-
-            # Kill children first (bottom-up), then the launcher itself
-            for kill_pid in all_pids:
-                try:
-                    os.kill(kill_pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-
-            # Finally kill the launcher process itself
-            aievobox_process.kill()
-        except (ProcessLookupError, PermissionError):
-            aievobox_process.kill()
-
-        aievobox_process.wait(timeout=10)
-        logger.info(f"[stop_rollout] AIEvoBox process {pid} killed successfully")
-    except Exception as e:
-        logger.warning(f"[stop_rollout] Error killing AIEvoBox: {e}")
-        try:
-            aievobox_process.kill()
-        except Exception:
-            pass
-
-    aievobox_process = None
-    return {"message": "AIEvoBox stopped", "pid": pid}
+            return {
+                "message": "AIEvoBox stopped",
+                "pid": pid,
+                "graceful": True,
+            }
+        logger.warning(
+            "[stop_rollout] Graceful shutdown timed out after %.1fs; "
+            "force killed launcher pid=%s",
+            timeout_s,
+            pid,
+        )
+        return {
+            "message": "AIEvoBox force stopped after graceful timeout",
+            "pid": pid,
+            "graceful": False,
+        }
+    except Exception:
+        logger.exception("[stop_rollout] Error stopping AIEvoBox pid=%s", pid)
+        if process.poll() is None:
+            try:
+                process.kill()
+                await asyncio.to_thread(process.wait, timeout=10)
+            except Exception:
+                logger.exception(
+                    "[stop_rollout] Failed to force kill AIEvoBox pid=%s", pid
+                )
+        return {
+            "message": "AIEvoBox stop encountered an error",
+            "pid": pid,
+            "graceful": False,
+        }
+    finally:
+        if aievobox_process is process:
+            aievobox_process = None
 
 
 @app.get("/health")
 async def health_check():
     """Health check endpoint."""
+    activity = read_rollout_activity(
+        os.environ.get("SAFACTORY_TIMING_LOG")
+        or os.path.join(LOG_DIR, "timing.jsonl")
+    )
     return {
         "status": "healthy",
-        "aievobox_running": aievobox_process is not None and aievobox_process.poll() is None,
+        "aievobox_running": aievobox_process is not None
+        and aievobox_process.poll() is None,
         "data_manager_initialized": data_manager is not None,
+        "activity_marker": activity.marker,
+        "last_activity_at": activity.last_activity_at,
+        "activity_event": activity.event,
+        "active_episodes": activity.active_episodes,
     }
 
 

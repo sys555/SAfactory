@@ -13,7 +13,9 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--job-id", type=str, default="", help="Simulation workflow id")
-    parser.add_argument("--mode", choices=["docker", "rjob", "sandbox"], default="docker")
+    parser.add_argument(
+        "--mode", choices=["docker", "rjob", "sandbox"], default="docker"
+    )
     parser.add_argument(
         "--rjob-config",
         type=str,
@@ -26,7 +28,6 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         default=DEFAULT_SANDBOX_CONFIG_PATH,
         help="YAML file for global OpenSandbox/Brainbox connection settings",
     )
-
     parser.add_argument("--agent-config", type=str, default=None, help="Single agent YAML config")
     parser.add_argument("--agent-start-config", type=str, default=None, help="Agent container startup YAML config")
     parser.add_argument("--agent-root", type=str, default="env", help="Directory scanned for agent YAML configs")
@@ -218,6 +219,13 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument("--llm-temperature", type=float, default=0.3)
     parser.add_argument("--rl-group-size", type=int, default=0)
     parser.add_argument("--rl-epoch", type=int, default=1)
+    parser.add_argument(
+        "--skip-group-id",
+        dest="skip_group_ids",
+        action="append",
+        default=[],
+        help="Deterministic rollout group ID to exclude; may be repeated",
+    )
     parser.add_argument(
         "--enable-evaluation",
         dest="evaluation_enabled",

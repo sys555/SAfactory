@@ -2,12 +2,52 @@
 
 一个 cyber env 的 RL 训练样例。
 
+> 当前目标是 **Sandbox + Pi + PPO**。下方 RJob 命令是历史记录，不适用于本次训练。
+> Sandbox 版已生成配置，但尚未完成真实集群 smoke test，不要直接启动正式训练。
+> 之前说不需要 AFS 是针对 RJob 的；对于此 Sandbox 方案，需要在 Sandbox 可见的
+> AFS 上准备各 CVE 的内层镜像缓存和 Pi runtime。外层使用 SWE-smith 的通用镜像。
+
+Sandbox 配置位于 `generated_pi_sandbox_exp1_js77`，使用 `env.sandbox.sh`。
+必须配置 PatchEval 专用 secrets 文件
+`/mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/.secrets/safactory-patcheval-sandbox.env`，其中包含
+`OPEN_SANDBOX_PROJECT`、`OPEN_SANDBOX_API_KEY`、`PATCHEVAL_SANDBOX_GATEWAY_BASE_URL` 和
+`GATEWAY_PROXY_UPSTREAM`。该文件只供 PatchEval 使用，不要复用或修改 SWE/Coding-Agent 的
+secrets 文件。`PATCHEVAL_SANDBOX_GATEWAY_BASE_URL` 必须是 Sandbox 可访问的
+`/v1/sessions` 地址；
+网关地址会被加入 Sandbox 网络允许列表。参考 SWE-smith 将离线 Pi runtime 放到
+`/sandbox-data/results/patcheval/pi-runtime.tar.gz`（保留符号链接），将 77 个内层镜像按 SWE-smith 的缓存格式放到
+`/sandbox-data/results/patcheval-image-cache`。每个缓存以镜像名的 SHA-256 命名，包含
+`.tar` 和对应 `.json` 元数据；Sandbox 只加载现成缓存，不会自动拉取缺失镜像。
+Pi runtime 已上传并校验；镜像准备是否完成须检查所有 77 个缓存条目。正式训练之前应先对
+单个 CVE 进行真实 Sandbox 验证：Pi 网关、镜像加载、官方 PoC 和单测、PPO reward，
+以及模型和 critic checkpoint 的实际加载。
+
+也可通过专用 Sandbox 将镜像直接准备到项目 AFS（需要 Sandbox 凭证和本地 registry 凭证）：
+
+```bash
+set -a
+source /mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/.secrets/safactory-patcheval-sandbox.env
+set +a
+PYTHONPATH=. python env/patcheval/prepare_afs_in_sandbox.py
+```
+
+也可以先在有 Docker 和 registry 权限的机器上准备，再复制到 AFS：
+
+```bash
+python env/patcheval/prepare_sandbox_image_cache.py \
+  --datasets-dir rl/examples/patcheval/generated_pi_sandbox_exp1_js77/datasets \
+  --cache-dir /path/to/local/patcheval-image-cache
+# 将此目录复制到 AFS 后，在 Sandbox 可见的对应路径执行：
+python env/patcheval/prepare_sandbox_image_cache.py \
+  --datasets-dir rl/examples/patcheval/generated_pi_sandbox_exp1_js77/datasets \
+  --cache-dir /sandbox-data/results/patcheval-image-cache --check-only
+```
+
+准备命令可能拉取和保存大量镜像，需先确认磁盘、AFS 空间和权限。
+
 ## 硬件要求
 
-- 4 台 8 卡 H200 机器（1 训练 head + 3 推理 worker，共 32 卡）
-- 训练 head：`10.102.242.51`，Megatron TP=4 × PP=2 × CP=4，跑 8 卡
-- 推理 worker：`10.102.217.14`、`10.102.217.27`、`10.102.217.42`，SGLang colocate
-- colocate 模式：训练 + 推理共享全部 32 卡
+- 默认 7 台 8 卡机器，共 56 卡：actor 32、critic 16、rollout 8，独立分配。
 
 ## 训练配置
 
@@ -16,9 +56,9 @@
 | 模型 | Qwen3.8-27B | GQA，TP 必须整除 num_query_groups=4 |
 | TP_SIZE | 4 | 张量并行 |
 | PP_SIZE | **2** | 流水线并行，64 层拆 2×32 层 |
-| CP_SIZE | **4** | 上下文并行，处理长序列 |
+| CP_SIZE | **1** | 对齐 SWE-smith 27B PPO |
 | MEGATRON_TO_HF_MODE | **raw** | 对齐官方，CP 需要 raw 模式 |
-| SLIME_COLOCATE | **true** | 训练+推理共享 GPU |
+| SLIME_COLOCATE | **false** | 训练与推理使用独立 GPU |
 | POOL_SIZE | 16 | 并发环境数 |
 | RL_GROUP_SIZE | 8 | 每个 CVE 采样 8 条轨迹 |
 | RL_ROLLOUT_GROUP_BATCH_SIZE | 8 | 每批 8 个 CVE |
@@ -26,7 +66,7 @@
 | RL_OFF_BY_N | 1 | 允许 1 版本偏差（rollout_id 从 1 开始） |
 | MAX_TOKENS_PER_GPU | 8192 | 对齐官方 |
 | RECOMPUTE_NUM_LAYERS | 1 | full recompute，对齐官方 |
-| TRAJ_TRUNCATION_MAX_SEQ_LEN | **0**（禁用） | 不截断，完整保留长轨迹 |
+| TRAJ_TRUNCATION_MAX_SEQ_LEN | **8192** | 训练轨迹截断 |
 | OPTIMIZER_CPU_OFFLOAD | true | 优化器卸到 CPU，省 ~40GB 显存 |
 | SGLANG_MEM_FRACTION_STATIC | 0.75 | KV cache 池占比 |
 | SGLANG_MAMBA_SCHEDULER_STRATEGY | extra_buffer | 修复 mamba pool 问题 |
@@ -37,7 +77,32 @@
 | CVE 任务 | 77 个 JS | 每个 300 副本 |
 | max_steps | 40 | 每条轨迹最大 LLM 步数 |
 
-## 启动
+## 历史 RJob 启动方法（不适用于 Sandbox）
+
+### 准备 Pi harness
+
+RJob 训练使用 Pi；已有 OpenCode/OpenHands 生成配置不能直接复用。先在联网的 Linux
+机器构建 Pi 1.5.1 + Node 22 runtime（参见 `env/tmax/offline_pi_harness/README.md`），
+然后将 runtime 目录放到 RJob pod 的 GPFS 挂载中。生成独立配置，例如：
+
+```bash
+cd /mnt/shared-storage-user/leishanzhe/repo/SAfactory
+# 设为 pod 内可见的绝对路径；需要包含 bin/node 和 bin/pi。
+export PI_RUNTIME_ROOT=/path/on/shared/storage/pi-runtime-1.5.1-node22.22.0
+export PATCH_EVAL_GENERATED_DIR=$PWD/rl/examples/patcheval/generated_pi_exp1_js77
+python env/patcheval/generate_full_config.py \
+  --baseline pi --mode rjob \
+  --dataset env/patcheval/PatchEval/patcheval/exp_agent/claudecode/dataset_js.jsonl \
+  --output-dir "$PATCH_EVAL_GENERATED_DIR" \
+  --rjob-pi-runtime-root "$PI_RUNTIME_ROOT" \
+  --claude-gateway-base-url http://localhost:8000/v1/sessions \
+  --claude-model model
+```
+
+`--claude-model` 是 gateway 的模型路由名，应与训练实际使用的 `RL_MODEL` 一致；
+gateway 地址在 rollout 时由 SAfactory 注入的 session URL 覆盖。以上生成参数名沿用
+已有配置生成器。Pi 当前仅支持 RJob 模式；训练入口默认设置 SGLang 的
+`qwen3_coder` tool-call parser。请先确认 runtime 与模型 gateway 在 pod 中可用。
 
 ### 第 1 步：启动 Ray 集群
 
@@ -53,8 +118,11 @@ ray start --address=10.102.242.51:6379 --num-gpus=8 --num-cpus=100 --disable-usa
 
 ### 第 2 步：验证集群
 
+下面的 4 节点命令是旧的 GRPO 示例，不能满足默认 PPO 资源需求；请先按
+第 3 步的 actor、critic 和 rollout GPU 数量扩容并连接 Ray 节点。
+
 ```bash
-# 训练机上跑，必须看到 4 个节点各 8 GPU
+# 训练机上跑，确认节点和 GPU 总数满足当前 PPO 配置
 python3 -c "
 import ray
 ray.init(address='auto')
@@ -67,9 +135,37 @@ ray.shutdown()
 
 ### 第 3 步：训练机窗口 1 — 启动 buffer server
 
+当前三个 `env.rjob*.sh` 默认使用 Pi harness 和 PPO。critic 默认从 actor 的
+Megatron checkpoint 初始化，与 SWE-smith 27B 的实际运行一致；也可以覆盖：
+
+```bash
+export PATCHEVAL_PPO_CRITIC_LOAD_DIR=/path/to/megatron-checkpoint
+```
+
+目录须包含 `latest_checkpointed_iteration.txt`。启动检查只验证路径和
+checkpoint 标记，不能保证权重兼容；PatchEval 首次运行仍需验证实际加载。
+默认 actor、critic、rollout 分别占用独立 GPU，27B 默认 32+16+8=56，
+9B 默认 4+4+4=12，35B 默认 16+16+8=40。请先按实际资源调整 Ray 集群；
+critic 资源可通过 `PATCHEVAL_CRITIC_NUM_NODES` 和
+`PATCHEVAL_CRITIC_NUM_GPUS_PER_NODE` 设置，并须满足模型并行要求。
+PPO 默认使用独立 DB、日志以及 actor/critic 保存目录；可以分别用
+`PATCHEVAL_DB_URL`、`PATCHEVAL_LOG_ROOT`、`PATCHEVAL_SAVE_DIR` 和
+`PATCHEVAL_PPO_CRITIC_SAVE_DIR` 覆盖。不要将新实验指向已有 GRPO 状态。
+DAPO 过滤默认关闭，PPO 下不能开启。训练 reward 从 evaluator 的 0/10
+缩放为 0/1，不做 GRPO 组归一化。
+
+27B 对齐 SWE-Smith 的 TP=4、PP=2、CP=1 和 8192 token 训练轨迹截断，
+同时启用分块 log-prob 和重计算。长轨迹会被截断，需通过 smoke test 验证显存。
+
+历史 RJob Pi 配置：任务容器直接从内部 registry 拉取 CVE 镜像，
+不是 SWE-Smith 的 Sandbox/AFS 镜像缓存方案，因此不能仅把镜像放进 AFS
+就替代 registry。launcher 侧官方复验可能还需要原始 CVE 镜像归档及 Docker；
+生成配置时的 `--archive-dir` 控制复验归档路径。迁移到 Sandbox/AFS 需要
+额外的 sandbox 启动和缓存适配；本次新增的 Sandbox 适配仍需真实环境验证，也未复制镜像。
+
 ```bash
 cd /mnt/shared-storage-user/leishanzhe/repo/SAfactory
-export PATCH_EVAL_GENERATED_DIR=$PWD/rl/examples/patcheval/generated_openhands_exp1_js77
+export PATCH_EVAL_GENERATED_DIR=$PWD/rl/examples/patcheval/generated_pi_exp1_js77
 export RL_ENV_SH=$PWD/rl/examples/patcheval/env.rjob.sh
 export CLEANUP_BEFORE_RUN=false
 bash rl/run_buffer_server.sh
@@ -79,7 +175,7 @@ bash rl/run_buffer_server.sh
 
 ```bash
 cd /mnt/shared-storage-user/leishanzhe/repo/SAfactory
-export PATCH_EVAL_GENERATED_DIR=$PWD/rl/examples/patcheval/generated_openhands_exp1_js77
+export PATCH_EVAL_GENERATED_DIR=$PWD/rl/examples/patcheval/generated_pi_exp1_js77
 export RL_ENV_SH=$PWD/rl/examples/patcheval/env.rjob.sh
 export CLEANUP_BEFORE_RUN=false
 export SKIP_RAY_START=true
@@ -352,5 +448,45 @@ v5 方案通过将 abort 提前到 rollout 阶段（flush 阶段不 abort），�
 - **验证**：`/stop_rollout` 修复后（不杀进程组），step 2+ 能否连续跑通多个 step
 - 如 flush_cache 仍超时：可升级 SGLang 到 v0.5.13+（包含 PR #24954，abort 天然安全），或加 `SGLANG_DISABLE_OVERLAP_SCHEDULE=true` 彻底消除 race
 - MAX_TOKENS_PER_GPU：当前 8192，可根据显存余量继续调优
-- reward 全 0 问题：考虑 partial-credit reward（参考 SWE-RL / SecureCodeRL）或混合简单任务
+- ~~reward 全 0 问题：考虑 partial-credit reward（参考 SWE-RL / SecureCodeRL）或混合简单任务~~ **已修复**（见下方 llm_proxy SSE 流式修复）
 - step 1 耗时分析：rollout 32min + log_probs 21min + actor_train 39min = ~93min/step，100 epoch 需要 ~155 小时（6.5 天）
+
+## 2026-09-14: llm_proxy SSE 流式修复 — reward=0 根因
+
+### 问题
+
+RL 训练所有轨迹 `response_length=0`、`reward=0`，但评测（同 baseline=opencode）正常。
+
+### 根因
+
+```
+opencode CLI → gateway (stream=True) → llm_proxy (返回 JSON，不是 SSE！)
+```
+
+1. opencode CLI 发送 `stream: True` 请求到 gateway
+2. gateway 转发到 llm_proxy，期望收到标准 OpenAI SSE 流式响应
+3. **llm_proxy 忽略 `stream` 参数，始终返回非流式 JSON**
+4. gateway 收到 JSON 当作 1 个 SSE chunk，`_collect_stream_metadata` 无法解析出 assistant message
+5. gateway 存到 DB 的 `session_steps.response` 字段为空/不完整
+6. buffer server 的 `_assistant_message_from_stored_response` 返回 None
+7. 轨迹只有 2 条消息（system + user），`response_length=0`，`reward=0`
+
+**评测正常**是因为评测的 upstream 是 SGLang（原生支持 SSE 流式），而 RL 训练的 upstream 是 llm_proxy（不支持流式）。
+
+### 修复
+
+修改 `rl/llm_proxy.py`：当请求包含 `stream=True` 时，将完整响应转换为标准 OpenAI SSE 格式返回。
+
+- 新增 `_stream_response()` 函数：将非流式 chat completion 响应转为 SSE 流（2 个 chunk + `[DONE]`）
+- `proxy_chat_completions` 检查 `payload.get("stream", False)`，stream=True 时返回 `StreamingResponse`
+- llm_proxy 仍然用 `stream=False` 调 SGLang `/generate`（一次性拿完整响应用于 trajectory 记录），然后转 SSE 给 gateway
+
+### 涉及文件
+
+| 文件 | 改动 |
+|---|---|
+| `rl/llm_proxy.py` | 新增 `StreamingResponse` import；新增 `_stream_response()` 函数；`proxy_chat_completions` 检查 `stream` 参数，stream=True 时返回 SSE 流 |
+
+### 验证
+
+修复后 gateway 的 `_collect_stream_metadata` 能正确解析 SSE chunk 中的 `delta.content` 和 `finish_reason`，将 assistant message 存入 `session_steps.response`，buffer server 能重建完整轨迹，`response_length > 0`，reward 不再恒为 0。

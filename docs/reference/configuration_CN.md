@@ -7,9 +7,7 @@ Safactory 有几类明确的配置入口：
 3. `--agent-config` 指定的 agent config YAML，或 `--agent-root` 下的全部配置。
 4. `--agent-start-config` 指定的 agent start config YAML。
 5. 可选的 `--rjob-config` 全局 RJob 配置。
-6. 可选的 `--sandbox-config` 全局 Sandbox 配置。
-
-`--mode` 支持 `docker`、`rjob` 和 `sandbox`。第三种运行时详见 [Sandbox 模式](sandbox-mode_CN.md)。
+`--mode` 支持 `docker` 和 `rjob`。
 
 本地 SQLite 运行时，gateway 和 launcher 必须共享同一个 DB URI。
 
@@ -45,12 +43,11 @@ python launcher.py \
 | 类别 | 参数 | 默认值 | 说明 |
 |------|------|--------|------|
 | Job | `--job-id` | 为空时生成 | 写入环境行和轨迹行的标识符。 |
-| Runtime | `--mode` | `docker` | 运行时分配器：`docker`、`rjob` 或 `sandbox`。 |
+| Runtime | `--mode` | `docker` | 运行时分配器：`docker` 或 `rjob`。 |
 | Config | `--agent-config` | `None` | 单个 agent task YAML 路径。 |
 | Config | `--agent-root` | `env` | 未设置 `--agent-config` 时扫描子目录 YAML。无法解析的 YAML 会 warning 后跳过。 |
-| Config | `--agent-start-config` | `None` | 定义每个 agent runtime 如何以 Docker、RJob 或 Sandbox 启动。 |
+| Config | `--agent-start-config` | `None` | 定义每个 agent runtime 如何以 Docker 或 RJob 启动。 |
 | Config | `--rjob-config` | `config.yaml` | 全局 RJob 连接和鉴权配置。 |
-| Config | `--sandbox-config` | `config.yaml` | 全局 OpenSandbox/Brainbox 连接与 Environment 配置。 |
 | Storage | `--storage-type` | `sqlite` | `sqlite` 或 `cloud`。 |
 | Storage | `--db-path` | SQLite 下为 `sqlite://env_trajs.db` | SQLite DB URI。Cloud storage 会忽略。 |
 | Gateway | `--gateway-base-url` | `http://127.0.0.1:8080/v1/sessions` | Gateway session root。需要按实际 gateway 端口覆盖。 |
@@ -273,8 +270,27 @@ rjob:
     cpu: 1
     gpu: 0
     memory_in_mb: 1024
+  # 可选：将该 agent 的所有 episode 固定到一个 RJob 节点。
+  affinity:
+    positive_tags:
+      - "node/lg-cmc-h-cpu-0042.host.h.pjlab.org.cn"
   mount_config:
     - "gpfs+gpfs://gpfs1/path/data:/app/data"
+```
+
+RJob 固定节点使用调度标签 `node/<节点名称>`，而不是节点 IP。启动 episode
+之前，可以通过 `rlaunch --positive-tags=node/<节点名称> --predict-only`
+确认该标签只筛选出目标节点。
+
+如果只要求 episode 落在一组节点中、无需均匀分配，可以使用 SAfactory 的
+`random_positive_tags`。每次构造 RJob 时会独立随机选择一个候选项：
+
+```yaml
+rjob:
+  affinity:
+    random_positive_tags:
+      - "node/worker-a.example.org"
+      - "node/worker-b.example.org"
 ```
 
 当 `container.runner_entrypoint.source` 指向本地文件时，RJob 模式会自动嵌入该文件。支持的 per-agent RJob key 包括连接覆盖、image pull policy、`resources`、`requests`、`env`、`labels`、`annotations`、`affinity`、`mount_config`、`mount`、`before_script`、`depends_on`、用于额外文件的 `embedded_files`、`replicas`、`poll_interval_s`、`termination_grace_period_seconds`、`local_storage_in_mb` 和清理相关 flags。

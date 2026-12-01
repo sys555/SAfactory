@@ -186,7 +186,7 @@ class RewardCommitter:
                 "reward": eval_result.normalized_score_10,
                 "meta_json": meta_json,
                 "is_terminal": True,
-                "is_truncated": truncated,
+                "is_truncated": truncated or bool(target.get("is_truncated")),
                 "is_session_completed": True,
             },
         )

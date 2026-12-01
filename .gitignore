@@ -38,3 +38,5 @@ tmp/
 
 # Local credentials / private config (do not commit)
 config.yaml
+
+.claude/

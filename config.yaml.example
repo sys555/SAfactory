@@ -14,6 +14,13 @@ rjob:
 
   # Optional but commonly shared across RJob submissions.
   charged_group: "evobox_proxy"
+  # Optional SAfactory extension: choose one node tag independently for each
+  # submitted episode. This constrains scheduling to the candidate set without
+  # guaranteeing an even distribution.
+  # affinity:
+  #   random_positive_tags:
+  #     - "node/worker-a.example.org"
+  #     - "node/worker-b.example.org"
   # NOTE: intentionally NOT set. rjob_cluster.resolve_gateway_base_url does
   # `cfg.get("gateway_base_url") or request.gateway_base_url`; if we hardcode an
   # IP here it goes stale the moment the training pod restarts (the runner then

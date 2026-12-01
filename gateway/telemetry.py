@@ -652,15 +652,6 @@ class TelemetryRecorder:
         output_bytes = stream_stats.output_bytes if stream_stats else None
         client_cancelled = stream_stats.client_cancelled if stream_stats else False
         upstream_cancelled = stream_stats.upstream_cancelled if stream_stats else False
-        is_truncated = self.cfg.max_steps >= 0 and ctx.llm_step_index == self.cfg.max_steps
-        if is_truncated:
-            binding.mark_model_truncated(ctx.requested_model, "max_steps_reached", completed_at)
-            await self._record_truncated_session(
-                ctx.session_id,
-                ctx.requested_model,
-                "max_steps_reached",
-            )
-
         return GatewayTelemetryRecord(
             event_type="gateway_inference",
             request_id=ctx.request_id,
@@ -712,9 +703,9 @@ class TelemetryRecorder:
             completed_at=completed_at,
             llm_step_index=ctx.llm_step_index,
             max_steps=self.cfg.max_steps,
-            is_truncated=is_truncated,
-            is_session_completed=is_truncated,
-            truncate_reason="max_steps_reached" if is_truncated else None,
+            is_truncated=False,
+            is_session_completed=False,
+            truncate_reason=None,
             synthetic_stop=ctx.synthetic_stop,
         )
 

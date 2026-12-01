@@ -48,7 +48,7 @@ Use Chinese docs when the user writes Chinese; otherwise use English docs.
 - Ensure `--llm-model` and `RL_MODEL` match a Gateway `llm_routes` key.
 - Keep Launcher, Gateway, and Buffer Server storage pointing at the same backend or SQLite URI.
 - For new environments, run a minimal Docker evaluation before recommending RL training.
-- Read `docs/internal/` only when the user explicitly asks about RJob, Sandbox, or internal deployment modes.
+- Read `docs/internal/` only when the user explicitly asks about RJob or internal deployment modes.
 
 ## When Information Is Missing
 

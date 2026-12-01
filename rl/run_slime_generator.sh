@@ -61,16 +61,34 @@ is_true() {
   esac
 }
 
-if is_true "${CLEANUP_BEFORE_RUN}"; then
-  pkill -9 sglang || true
-  "${RAY_BIN}" stop --force || true
-  pkill -9 ray || true
-  pkill -9 raylet || true
-  pkill -9 gcs_server || true
-  if is_true "${KILL_PYTHON_BEFORE_RUN}"; then
-    pkill -9 python || true
+if [[ "${PATCHEVAL_PPO_PREFLIGHT:-0}" == 1 && "${ADVANTAGE_ESTIMATOR:-}" == ppo ]]; then
+  if [[ -z "${PPO_CRITIC_LOAD_DIR:-}" || ! -f "${PPO_CRITIC_LOAD_DIR}/latest_checkpointed_iteration.txt" ]]; then
+    echo "PatchEval PPO requires a Megatron critic load directory with latest_checkpointed_iteration.txt (defaults to LOAD_DIR; override with PATCHEVAL_PPO_CRITIC_LOAD_DIR)." >&2
+    exit 1
   fi
-  sleep 2
+  if [[ "$(realpath -m "${PPO_CRITIC_SAVE_DIR}")" == "$(realpath -m "${SAVE_DIR}")" ]]; then
+    echo "PatchEval PPO requires separate actor and critic save paths." >&2
+    exit 1
+  fi
+  if is_true "${PPO_USE_MEGATRON_ROLE_CONFIG:-false}"; then
+    echo "PatchEval PPO preflight uses legacy critic arguments; role config is not supported by this environment." >&2
+    exit 1
+  fi
+  if is_true "${DAPO_filter:-false}"; then
+    echo "PatchEval PPO requires PATCHEVAL_DAPO_FILTER=false." >&2
+    exit 1
+  fi
+  for ppo_size in "${ACTOR_NUM_NODES}" "${ACTOR_NUM_GPUS_PER_NODE}" "${CRITIC_NUM_NODES}" "${CRITIC_NUM_GPUS_PER_NODE}" "${TP_SIZE}" "${PP_SIZE}" "${CP_SIZE}"; do
+    if [[ ! "${ppo_size}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "PatchEval PPO GPU and model parallel sizes must be positive integers." >&2
+      exit 1
+    fi
+  done
+  ppo_parallel_size=$((TP_SIZE * PP_SIZE * CP_SIZE))
+  if (( (ACTOR_NUM_NODES * ACTOR_NUM_GPUS_PER_NODE) % ppo_parallel_size != 0 || (CRITIC_NUM_NODES * CRITIC_NUM_GPUS_PER_NODE) % ppo_parallel_size != 0 )); then
+    echo "PatchEval PPO actor and critic GPU counts must each be divisible by TP*PP*CP (${ppo_parallel_size})." >&2
+    exit 1
+  fi
 fi
 
 require_dir "${AIEVOBOX_ROOT}" "AIEVOBOX_ROOT"
@@ -84,6 +102,9 @@ if [[ -n "${AIEVOBOX_AGENT_CONFIG:-}" ]]; then
 fi
 if [[ -n "${AIEVOBOX_AGENT_START_CONFIG:-}" ]]; then
   require_file "${AIEVOBOX_AGENT_START_CONFIG}" "AIEVOBOX_AGENT_START_CONFIG"
+fi
+if [[ -n "${MEGATRON_CONFIG_PATH:-}" ]]; then
+  require_file "${MEGATRON_CONFIG_PATH}" "MEGATRON_CONFIG_PATH"
 fi
 mkdir -p "${SAVE_DIR}" "${WANDB_DIR}" "${LOG_ROOT}"
 
@@ -121,7 +142,6 @@ export WANDB_MODE
 export PYTHONUNBUFFERED
 export PYTORCH_CUDA_ALLOC_CONF
 export PYTORCH_ALLOC_CONF
-export TRAJ_TRUNCATION_MAX_SEQ_LEN
 export MODEL_ARGS_ROTARY_BASE
 
 source "${MODEL_SCRIPT}"
@@ -167,6 +187,12 @@ ROLLOUT_ARGS=(
   --global-batch-size "${RL_GLOBAL_BATCH_SIZE}"
   --loss-mask-type "${LOSS_MASK_TYPE}"
 )
+if [[ -n "${SLIME_ROLLOUT_TOP_P:-}" ]]; then
+  ROLLOUT_ARGS+=(--rollout-top-p "${SLIME_ROLLOUT_TOP_P}")
+fi
+if [[ -n "${NUM_STEPS_PER_ROLLOUT:-}" ]]; then
+  ROLLOUT_ARGS+=(--num-steps-per-rollout "${NUM_STEPS_PER_ROLLOUT}")
+fi
 if [[ -n "${CUSTOM_REWARD_POST_PROCESS_PATH:-}" ]]; then
   ROLLOUT_ARGS+=(--custom-reward-post-process-path "${CUSTOM_REWARD_POST_PROCESS_PATH}")
 fi
@@ -188,7 +214,21 @@ MEGATRON_ARGS=(
   --accumulate-allreduce-grads-in-fp32
   --attention-softmax-in-fp32
   --attention-backend "${ATTENTION_BACKEND}"
+  --distributed-timeout-minutes "${DISTRIBUTED_TIMEOUT_MINUTES:-10}"
 )
+if [[ -n "${MEGATRON_CONFIG_PATH:-}" ]]; then
+  MEGATRON_ARGS+=(--megatron-config-path "${MEGATRON_CONFIG_PATH}")
+fi
+# CP communication type: Megatron defaults to "p2p", but the HuggingfaceAttention
+# backend (transformer_impl="local", used with --attention-backend flash) only
+# implements all-gather CP (_AllGatherForDuplicatedComputation in hf_attention.py).
+# With p2p the TransformerConfig __post_init__ raises:
+#   "fallback_to_eager_attn only supports all_gather communication type for
+#    context parallelism, but got self.cp_comm_type='p2p' instead."
+# Only take effect when CP_SIZE > 1.
+if (( CP_SIZE > 1 )); then
+  MEGATRON_ARGS+=(--cp-comm-type all_gather)
+fi
 if [[ -n "${DECODER_LAST_PIPELINE_NUM_LAYERS:-}" ]]; then
   MEGATRON_ARGS+=(--decoder-last-pipeline-num-layers "${DECODER_LAST_PIPELINE_NUM_LAYERS}")
 fi
@@ -212,6 +252,17 @@ fi
 if is_true "${CALCULATE_PER_TOKEN_LOSS}"; then
   TRAIN_ARGS+=(--calculate-per-token-loss)
 fi
+if is_true "${NO_CHECK_NAN_IN_LOSS_AND_GRAD:-true}"; then
+  TRAIN_ARGS+=(--no-check-for-nan-in-loss-and-grad)
+fi
+# Long-trajectory OOM: chunk vocab-parallel entropy/logprob so the fp32
+# [T, vocab/TP] transient stays small. Recompute drops those tensors in backward.
+if [[ -n "${LOG_PROBS_CHUNK_SIZE:-}" && "${LOG_PROBS_CHUNK_SIZE}" != "-1" ]]; then
+  TRAIN_ARGS+=(--log-probs-chunk-size "${LOG_PROBS_CHUNK_SIZE}")
+fi
+if is_true "${RECOMPUTE_LOSS_FUNCTION:-false}"; then
+  TRAIN_ARGS+=(--recompute-loss-function)
+fi
 
 GRPO_ARGS=(
   --advantage-estimator "${ADVANTAGE_ESTIMATOR}"
@@ -221,8 +272,54 @@ GRPO_ARGS=(
   --kl-loss-type "${KL_LOSS_TYPE:-low_var_kl}"
   --kl-coef "${KL_COEF:-0.00}"
 )
+TRAIN_RESOURCE_ARGS=(
+  --actor-num-nodes "${ACTOR_NUM_NODES}"
+  --actor-num-gpus-per-node "${ACTOR_NUM_GPUS_PER_NODE}"
+)
+if [[ "${ADVANTAGE_ESTIMATOR}" == "ppo" ]]; then
+  : "${CRITIC_NUM_NODES:=${ACTOR_NUM_NODES}}"
+  : "${CRITIC_NUM_GPUS_PER_NODE:=${ACTOR_NUM_GPUS_PER_NODE}}"
+  TRAIN_RESOURCE_ARGS+=(
+    --critic-num-nodes "${CRITIC_NUM_NODES}"
+    --critic-num-gpus-per-node "${CRITIC_NUM_GPUS_PER_NODE}"
+  )
+  GRPO_ARGS+=(
+    --gamma "${PPO_GAMMA:-1.0}"
+    --lambd "${PPO_LAMBD:-1.0}"
+    --value-clip "${PPO_VALUE_CLIP:-0.2}"
+    --num-critic-only-steps "${PPO_NUM_CRITIC_ONLY_STEPS:-0}"
+  )
+  if is_true "${PPO_USE_MEGATRON_ROLE_CONFIG:-false}"; then
+    : "${MEGATRON_CONFIG_PATH:?PPO Megatron role config path is required}"
+    require_file "${MEGATRON_CONFIG_PATH}" "PPO Megatron role config"
+  else
+    if [[ -n "${PPO_CRITIC_LOAD_DIR:-}" ]]; then
+      require_dir "${PPO_CRITIC_LOAD_DIR}" "PPO_CRITIC_LOAD_DIR"
+      GRPO_ARGS+=(--critic-load "${PPO_CRITIC_LOAD_DIR}")
+    fi
+    if [[ -n "${PPO_CRITIC_SAVE_DIR:-}" ]]; then
+      mkdir -p "${PPO_CRITIC_SAVE_DIR}"
+      GRPO_ARGS+=(--critic-save "${PPO_CRITIC_SAVE_DIR}")
+    fi
+    if [[ -n "${PPO_CRITIC_LR:-}" ]]; then
+      GRPO_ARGS+=(--critic-lr "${PPO_CRITIC_LR}")
+    fi
+    if [[ -n "${PPO_CRITIC_LR_WARMUP_ITERS:-}" ]]; then
+      GRPO_ARGS+=(--critic-lr-warmup-iters "${PPO_CRITIC_LR_WARMUP_ITERS}")
+    fi
+  fi
+  if is_true "${PPO_NORMALIZE_ADVANTAGES:-true}"; then
+    GRPO_ARGS+=(--normalize-advantages)
+  fi
+fi
+if is_true "${USE_KL_LOSS:-false}"; then
+  GRPO_ARGS+=(--use-kl-loss)
+fi
 if [[ -n "${EPS_CLIP_HIGH:-}" ]]; then
   GRPO_ARGS+=(--eps-clip-high "${EPS_CLIP_HIGH}")
+fi
+if ! is_true "${GRPO_STD_NORMALIZATION:-true}"; then
+  GRPO_ARGS+=(--disable-grpo-std-normalization)
 fi
 if is_true "${USE_OPD:-false}"; then
   GRPO_ARGS+=(--use-opd --opd-type "${OPD_TYPE:-sglang}" --opd-kl-coef "${OPD_KL_COEF:-1.0}")
@@ -256,6 +353,9 @@ if is_true "${USE_WANDB}"; then
   if is_true "${WANDB_ALWAYS_USE_TRAIN_STEP}"; then
     WANDB_ARGS+=(--wandb-always-use-train-step)
   fi
+  if ! is_true "${WANDB_RANDOM_SUFFIX:-true}"; then
+    WANDB_ARGS+=(--disable-wandb-random-suffix)
+  fi
 fi
 
 read -r -a CUDA_GRAPH_BS_ARRAY <<< "${SGLANG_CUDA_GRAPH_BS:-}"
@@ -266,6 +366,12 @@ SGLANG_ARGS=(
   --sglang-log-level "${SGLANG_LOG_LEVEL}"
   --sglang-log-level-http "${SGLANG_LOG_LEVEL_HTTP}"
 )
+if [[ -n "${SGLANG_TOOL_CALL_PARSER:-}" ]]; then
+  SGLANG_ARGS+=(--sglang-tool-call-parser "${SGLANG_TOOL_CALL_PARSER}")
+fi
+if [[ -n "${SGLANG_REASONING_PARSER:-}" ]]; then
+  SGLANG_ARGS+=(--sglang-reasoning-parser "${SGLANG_REASONING_PARSER}")
+fi
 if [[ -n "${SGLANG_MAX_RUNNING_REQUESTS:-}" ]]; then
   SGLANG_ARGS+=(--sglang-max-running-requests "${SGLANG_MAX_RUNNING_REQUESTS}")
 fi
@@ -367,14 +473,24 @@ RUNTIME_ENV_JSON="{\
   \"env_vars\": {\
     \"AIEVOBOX_ROOT\": \"${AIEVOBOX_ROOT}\",\
     \"AIEVOBOX_RUN_DIR\": \"${AIEVOBOX_RUN_DIR}\",\
+    \"LOG_ROOT\": \"${LOG_ROOT}\",\
+    \"SAFACTORY_TIMING_LOG\": \"${SAFACTORY_TIMING_LOG}\",\
     \"PYTHONPATH\": \"${RAY_RUNTIME_PYTHONPATH}\",\
     \"CUDA_DEVICE_MAX_CONNECTIONS\": \"${CUDA_DEVICE_MAX_CONNECTIONS}\",\
+    \"OMP_NUM_THREADS\": \"${OMP_NUM_THREADS:-1}\",\
+    \"MKL_NUM_THREADS\": \"${MKL_NUM_THREADS:-1}\",\
+    \"OPENBLAS_NUM_THREADS\": \"${OPENBLAS_NUM_THREADS:-1}\",\
     \"LLM_PROXY_PORT\": \"${LLM_PROXY_PORT}\",\
     \"LLM_MAX_LENGTH\": \"${LLM_MAX_LENGTH}\",\
     \"LLM_TEMPERATURE\": \"${LLM_TEMPERATURE}\",\
     \"LLM_TOP_P\": \"${LLM_TOP_P}\",\
     \"AIEVOBOX_LLM_PROXY_WORKERS\": \"${AIEVOBOX_LLM_PROXY_WORKERS}\",\
     \"AIEVOBOX_TRAININFO_WORKERS\": \"${AIEVOBOX_TRAININFO_WORKERS}\",\
+    \"AIEVOBOX_POOL_SIZE\": \"${AIEVOBOX_POOL_SIZE:-0}\",\
+    \"AIEVOBOX_ROLLOUT_WATCHDOG_ENABLED\": \"${AIEVOBOX_ROLLOUT_WATCHDOG_ENABLED:-true}\",\
+    \"AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH\": \"${AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH:-false}\",\
+    \"AIEVOBOX_ROLLOUT_POLL_TIMEOUT_S\": \"${AIEVOBOX_ROLLOUT_POLL_TIMEOUT_S:-30}\",\
+    \"AIEVOBOX_ROLLOUT_FETCH_INTERVAL_S\": \"${AIEVOBOX_ROLLOUT_FETCH_INTERVAL_S:-5}\",\
     \"LLM_PROXY_URL\": \"${LLM_PROXY_URL}\",\
     \"ROLLOUT_BUFFER_URL\": \"${ROLLOUT_BUFFER_URL}\",\
     \"SLIME_ROLLBUF_RESTART_TRAINING\": \"${SLIME_ROLLBUF_RESTART_TRAINING}\",\
@@ -390,11 +506,21 @@ RUNTIME_ENV_JSON="{\
     \"WANDB_DIR\": \"${WANDB_DIR}\",\
     \"NCCL_IB_DISABLE\": \"${NCCL_IB_DISABLE:-1}\",\
     \"NCCL_NET\": \"${NCCL_NET:-Socket}\",\
-    \"NCCL_SOCKET_IFNAME\": \"${NCCL_SOCKET_IFNAME:-bond0}\",\
+    \"NCCL_SOCKET_IFNAME\": \"${NCCL_SOCKET_IFNAME:-^lo,docker0,kube-ipvs0,host0}\",\
     \"PYTORCH_CUDA_ALLOC_CONF\": \"${PYTORCH_CUDA_ALLOC_CONF}\",\
     \"PYTORCH_ALLOC_CONF\": \"${PYTORCH_ALLOC_CONF}\",\
-    \"TRAJ_TRUNCATION_MAX_SEQ_LEN\": \"${TRAJ_TRUNCATION_MAX_SEQ_LEN:-8192}\",\
-    \"LOSS_MASK_TYPE\": \"${LOSS_MASK_TYPE:-qwen3_5}\"\
+    \"LOSS_MASK_TYPE\": \"${LOSS_MASK_TYPE:-qwen3_5}\",\
+    \"SAFACTORY_RL_PATCHES\": \"${SAFACTORY_RL_PATCHES:-}\",\
+    \"PPO_PHYSICAL_TRAIN_GPUS\": \"${PPO_PHYSICAL_TRAIN_GPUS:-}\",\
+    \"PPO_PHYSICAL_ROLLOUT_GPUS\": \"${PPO_PHYSICAL_ROLLOUT_GPUS:-}\",\
+    \"PPO_GPU_NODE_COUNT\": \"${PPO_GPU_NODE_COUNT:-}\",\
+    \"PPO_GPUS_PER_NODE\": \"${PPO_GPUS_PER_NODE:-}\",\
+    \"ACTOR_NUM_NODES\": \"${ACTOR_NUM_NODES:-}\",\
+    \"ACTOR_NUM_GPUS_PER_NODE\": \"${ACTOR_NUM_GPUS_PER_NODE:-}\",\
+    \"CRITIC_NUM_NODES\": \"${CRITIC_NUM_NODES:-}\",\
+    \"CRITIC_NUM_GPUS_PER_NODE\": \"${CRITIC_NUM_GPUS_PER_NODE:-}\",\
+    \"FUSED_VOCAB_LOGPROB\": \"${FUSED_VOCAB_LOGPROB:-0}\",\
+    \"FUSED_VOCAB_CHUNK\": \"${FUSED_VOCAB_CHUNK:-4096}\"\
   }\
 }"
 
@@ -408,7 +534,17 @@ echo "  Slime: ${SLIME_HOME}"
 echo "  Megatron: ${MEGATRON_HOME}"
 echo "  HF checkpoint: ${HF_CKPT_DIR}"
 echo "  Load dir: ${LOAD_DIR:-<none>}"
+echo "  Advantage estimator: ${ADVANTAGE_ESTIMATOR}"
+if [[ "${ADVANTAGE_ESTIMATOR}" == "ppo" ]]; then
+  echo "  PPO critic load: ${PPO_CRITIC_LOAD_DIR:-${LOAD_DIR:-<none>}}"
+  echo "  PPO critic save: ${PPO_CRITIC_SAVE_DIR:-<none>}"
+  echo "  PPO gamma/lambda: ${PPO_GAMMA:-1.0}/${PPO_LAMBD:-1.0}"
+fi
 echo "  Actor GPUs/node: ${ACTOR_NUM_GPUS_PER_NODE}"
+if [[ "${ADVANTAGE_ESTIMATOR}" == "ppo" ]]; then
+  echo "  Critic nodes: ${CRITIC_NUM_NODES}"
+  echo "  Critic GPUs/node: ${CRITIC_NUM_GPUS_PER_NODE}"
+fi
 echo "  Rollout GPUs: ${ROLLOUT_NUM_GPUS}"
 echo "  Rollout GPUs/engine: ${ROLLOUT_NUM_GPUS_PER_ENGINE}"
 echo "  Rollout buffer: ${ROLLOUT_BUFFER_URL}"
@@ -423,7 +559,7 @@ fi
 # Multi-node: pre-build the Ray cluster manually (head + `ray start --address`
 # on workers), then run with SKIP_RAY_START=1 so this script reuses the existing
 # cluster instead of `ray start --head` (which would restart Ray and drop the
-# workers). Also set CLEANUP_BEFORE_RUN=false so the pre-started cluster survives.
+# workers).
 if is_true "${SKIP_RAY_START:-false}"; then
   echo "SKIP_RAY_START=1: reusing existing Ray cluster at ${RAY_ADDRESS} (multi-node)"
 else
@@ -433,8 +569,7 @@ fi
 "${RAY_BIN}" job submit --address="${RAY_ADDRESS}" \
   --runtime-env-json="${RUNTIME_ENV_JSON}" \
   -- "${PYTHON_BIN}" "${TRAIN_ENTRYPOINT}" \
-  --actor-num-nodes "${ACTOR_NUM_NODES}" \
-  --actor-num-gpus-per-node "${ACTOR_NUM_GPUS_PER_NODE}" \
+  "${TRAIN_RESOURCE_ARGS[@]}" \
   ${ROLLOUT_NUM_GPUS_ARG} \
   "${MODEL_ARGS[@]}" \
   "${MEGATRON_ARGS[@]}" \

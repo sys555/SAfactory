@@ -128,6 +128,34 @@ export NUM_ROLLOUT="${NUM_ROLLOUT:-300}"
 
 `RL_MODEL` is the Gateway route key and is also the route name used when Buffer Server auto-generates a Gateway config. With auto-started Gateway, it is routed to the LLM proxy hosted by Slime generator. With an external Gateway, the external config must provide the same route key.
 
+### Multi-agent arena with a frozen opponent
+
+An arena can keep one policy trainable while routing the other agent to a
+frozen inference server. Set the optional opponent route variables in the same
+environment loaded by Slime and Buffer Server:
+
+```bash
+export RL_MODEL=learner
+export RL_OPPONENT_MODEL=opponent-base
+export RL_OPPONENT_BASE_URL=http://OPPONENT_HOST:30000/v1
+export RL_OPPONENT_API_KEY=EMPTY
+export RL_OPPONENT_MAX_CONCURRENCY=1
+```
+
+The generated Gateway sends `RL_MODEL` to the online Slime LLM proxy and sends
+`RL_OPPONENT_MODEL` to `RL_OPPONENT_BASE_URL`. Environment adapters must use a
+session-scoped URL only for the learner and a sessionless `/v1` URL for the
+opponent. Otherwise opponent assistant tokens can contaminate the learner
+trajectory and invalidate policy-gradient attribution.
+
+The complete CyberArena Qwen3.6 35B recipe is in
+[`rl/examples/cyber_arena_35b`](../../rl/examples/cyber_arena_35b/README.md).
+It rotates the learner between both seats, keeps the opponent frozen, and uses
+one-round training tasks. A single CyberArena Docker host still supports only
+one active match; do not increase its pool size to emulate parallel rollout.
+The staged 32-GPU Qwen3.5-9B and 80-GPU Qwen3.8-27B recipes are documented in
+[`rl/examples/cyber_arena_qwen_schedule`](../../rl/examples/cyber_arena_qwen_schedule/README.md).
+
 ## Start Training
 
 Follow the root README and start two processes from the repository root.
@@ -184,7 +212,7 @@ Launcher and data:
 | Variable | Used as | Description |
 |----------|---------|-------------|
 | `AIEVOBOX_ROOT` | launcher path and Python path | SAfactory repository root. |
-| `AIEVOBOX_MODE` | `--mode` | `docker`, `rjob`, or `sandbox`. |
+| `AIEVOBOX_MODE` | `--mode` | `docker` or `rjob`. |
 | `STORAGE_TYPE` | `--storage-type` | `sqlite` or `cloud`. |
 | `AIEVOBOX_DB_URL` | `--db-path` | SQLite URI used by launcher, Gateway, and Buffer Server. |
 | `AIEVOBOX_AGENT_CONFIG` | `--agent-config` | Single v2 agent config YAML. |
@@ -193,6 +221,10 @@ Launcher and data:
 | `AIEVOBOX_GATEWAY_BASE_URL` | `--gateway-base-url` | Gateway session root. There is no LLM proxy fallback. |
 | `AIEVOBOX_ENABLE_EVALUATION` | `--enable-evaluation` | Set to `1`, `true`, `yes`, or `on` to run evaluation and commit trainable rewards. |
 | `RL_MODEL` | `--llm-model` | Gateway route key or rollout model identifier. |
+| `RL_OPPONENT_MODEL` | generated Gateway route | Optional distinct route key for a frozen arena opponent. |
+| `RL_OPPONENT_BASE_URL` | opponent route upstream | Required absolute OpenAI-compatible `/v1` URL when `RL_OPPONENT_MODEL` is set. |
+| `RL_OPPONENT_API_KEY` | opponent route credential | Optional credential forwarded only to the frozen opponent upstream. |
+| `RL_OPPONENT_MAX_CONCURRENCY` | opponent route limit | Optional positive concurrency cap; defaults to learner route capacity. |
 | `LLM_TEMPERATURE` | `--llm-temperature` | Sampling temperature. |
 | `AIEVOBOX_MAX_STEPS` | `--max-steps` | Episode step limit. |
 | `AIEVOBOX_POOL_SIZE` | `--pool-size` | Launcher pool size. |

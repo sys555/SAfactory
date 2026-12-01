@@ -41,6 +41,14 @@ _USER_ONLY_BASE = [{"role": "user", "content": "I am a user."}]
 # Regexes for parsing Qwen text-format tool calls.
 _FUNCTION_BLOCK_RE = re.compile(r"<function=(\w+)>(.*?)</function>", re.DOTALL)
 _PARAM_BLOCK_RE = re.compile(r"<parameter=(\w+)>(.*?)</parameter>", re.DOTALL)
+_TOOL_USE_BLOCK_RE = re.compile(
+    r"\[tool_use\][^\n]*\n\s*```(?:json)?\s*(.*?)\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
+_USE_TOOL_MARKER_RE = re.compile(
+    r"^[ \t]*\[use_tool:([A-Za-z0-9_.-]+)\][ \t]*$",
+    re.MULTILINE,
+)
 # Trailing tool-call delimiter token (a `<...>` tag) right before the first
 # `<function=` — stripped from the reasoning content we return.
 _TRAILING_TAG_RE = re.compile(r"\s*<[^>]*>\s*$")
@@ -93,7 +101,9 @@ class QwenChatTemplateAdapter(ChatTemplateAdapter):
     # -- tool call parsing -----------------------------------------------------
 
     def parse_tool_calls(
-        self, assistant_text: str
+        self,
+        assistant_text: str,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[Optional[str], Optional[List[Dict[str, Any]]], Optional[str]]:
         """Convert Qwen text-format tool calls into OpenAI ``tool_calls``.
 
@@ -106,7 +116,10 @@ class QwenChatTemplateAdapter(ChatTemplateAdapter):
         """
         blocks = list(_FUNCTION_BLOCK_RE.finditer(assistant_text))
         if not blocks:
-            return assistant_text, None, None
+            parsed = self._parse_tool_use_json(assistant_text, tools)
+            if parsed[1] is not None:
+                return parsed
+            return self._parse_zero_arg_tool_marker(assistant_text, tools)
 
         tool_calls: List[Dict[str, Any]] = []
         for idx, blk in enumerate(blocks):
@@ -129,6 +142,94 @@ class QwenChatTemplateAdapter(ChatTemplateAdapter):
         content = assistant_text[: blocks[0].start()]
         content = _TRAILING_TAG_RE.sub("", content).strip()
         return (content or None), tool_calls, "tool_calls"
+
+    def _parse_tool_use_json(
+        self,
+        assistant_text: str,
+        tools: Optional[List[Dict[str, Any]]],
+    ) -> Tuple[Optional[str], Optional[List[Dict[str, Any]]], Optional[str]]:
+        """Parse the JSON fallback emitted by Qwen under OpenCode prompts."""
+        valid_names = {
+            str((tool.get("function") or {}).get("name") or "")
+            for tool in tools or []
+            if isinstance(tool, dict)
+        }
+        tool_calls: List[Dict[str, Any]] = []
+        first_start: Optional[int] = None
+        for block in _TOOL_USE_BLOCK_RE.finditer(assistant_text):
+            try:
+                payload = json.loads(block.group(1))
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            name = payload.get("tool") or payload.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            if valid_names and name not in valid_names:
+                continue
+            arguments = payload.get("args", payload.get("arguments", {}))
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    arguments = {"_raw": arguments}
+            if not isinstance(arguments, dict):
+                arguments = {"_raw": arguments}
+            if first_start is None:
+                first_start = block.start()
+            tool_calls.append(
+                {
+                    "id": f"call_{len(tool_calls)}",
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps(arguments, ensure_ascii=False),
+                    },
+                }
+            )
+
+        if not tool_calls or first_start is None:
+            return assistant_text, None, None
+        content = assistant_text[:first_start].strip()
+        return (content or None), tool_calls, "tool_calls"
+
+    def _parse_zero_arg_tool_marker(
+        self,
+        assistant_text: str,
+        tools: Optional[List[Dict[str, Any]]],
+    ) -> Tuple[Optional[str], Optional[List[Dict[str, Any]]], Optional[str]]:
+        """Parse OpenCode's exact ``[use_tool:NAME]`` zero-argument fallback."""
+        markers = list(_USE_TOOL_MARKER_RE.finditer(assistant_text))
+        if len(markers) != 1 or assistant_text[markers[0].end():].strip():
+            return assistant_text, None, None
+
+        name = markers[0].group(1)
+        matching_tools = [
+            tool for tool in tools or []
+            if isinstance(tool, dict)
+            and isinstance(tool.get("function"), dict)
+            and tool["function"].get("name") == name
+        ]
+        if len(matching_tools) != 1 or not self._allows_empty_arguments(matching_tools[0]):
+            return assistant_text, None, None
+
+        content = assistant_text[:markers[0].start()].strip()
+        tool_call = {
+            "id": "call_0",
+            "type": "function",
+            "function": {"name": name, "arguments": "{}"},
+        }
+        return (content or None), [tool_call], "tool_calls"
+
+    @staticmethod
+    def _allows_empty_arguments(tool: Dict[str, Any]) -> bool:
+        function = tool.get("function") or {}
+        parameters = function.get("parameters") or {}
+        if not isinstance(parameters, dict):
+            return False
+        required = parameters.get("required", [])
+        return parameters.get("type", "object") == "object" and required == []
 
     # -- message delta rendering (for training mask) --------------------------
 

@@ -3,7 +3,7 @@
 SAfactory v2 将每个环境视为外部 agent runtime。一个 runtime 由以下部分描述：
 
 - agent config：任务行、dataset、`env_params` 和镜像；
-- agent start config：Docker、RJob 或 Sandbox 的启动细节；
+- agent start config：Docker 或 RJob 的启动细节；
 - 可选的 `rule_evaluator.py`：rollout 后的 reward 转换。
 
 用于新用户上手、smoke test、评测和 RL 示例的标准环境是 **Geo3K**。
@@ -184,4 +184,4 @@ Agent config 的 `dataset` 支持 JSON、JSONL、YAML list 和 parquet。
 }
 ```
 
-在 JSON mode 下，如果 runtime 以非零状态退出，Docker/RJob/Sandbox runner 会视为运行时失败，即使 stdout 中有部分输出。
+在 JSON mode 下，如果 runtime 以非零状态退出，Docker/RJob runner 会视为运行时失败，即使 stdout 中有部分输出。

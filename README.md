@@ -19,7 +19,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Execution](https://img.shields.io/badge/mode-docker%20%7C%20rjob%20%7C%20sandbox-orange)
+![Execution](https://img.shields.io/badge/mode-docker%20%7C%20rjob-orange)
 ![LLM](https://img.shields.io/badge/LLM-OpenAI--compatible-purple)
 
 </div>
@@ -228,13 +228,12 @@ Buffer Server can automatically start a Gateway and route `RL_MODEL` to the Slim
 | Internal Doc | What it covers |
 |--------------|----------------|
 | [RJob Mode](docs/internal/rjob-mode.md) | Remote RJob runtime config, authentication, mounts, Gateway reachability, and Geo3K examples. |
-| [Sandbox Mode](docs/internal/sandbox-mode.md) | Brainbox Sandbox Environment config, volumes, lifecycle, and launch flow. |
 
 ### Reference
 
 | Reference | What it covers |
 |-----------|----------------|
-| [CLI And Configuration](docs/reference/configuration.md) | Launcher flags, Gateway config, agent config, start config, RJob, and Sandbox settings. |
+| [CLI And Configuration](docs/reference/configuration.md) | Launcher flags, Gateway config, agent config, start config, and RJob settings. |
 | [Supported Environments](docs/reference/environments.md) | Checked-in adapters, the standard Geo3K path, and the runtime matrix. |
 | [Gateway Reference](docs/reference/gateway.md) | OpenAI-compatible routes, session endpoints, telemetry, request logs, and storage consistency. |
 | [Report](https://arxiv.org/pdf/2605.06230) | SAfactory report. |

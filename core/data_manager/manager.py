@@ -111,6 +111,7 @@ class DataManager:
         *,
         job_id: Optional[str] = None,
         env_id: Optional[str] = None,
+        env_ids: Optional[List[str]] = None,
         after_id: int = 0,
         offset: int = 0,
         limit: Optional[int] = None,
@@ -121,6 +122,7 @@ class DataManager:
         return await self._strategy.list_environment_rows(EnvironmentQuery(
             job_id=job_id or self.job_id,
             env_id=env_id,
+            env_ids=tuple(env_ids or ()),
             after_id=max(0, int(after_id)),
             offset=max(0, int(offset)),
             limit=None if limit is None else max(0, int(limit)),

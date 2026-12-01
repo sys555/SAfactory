@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -12,6 +13,35 @@ from chat_template_adapter import BASE_CHAT_HISTORY, ChatTemplateAdapter, create
 
 logger = logging.getLogger(__name__)
 THINK_BLOCK_RE = re.compile(r"\s*<think>.*?</think>\s*", re.DOTALL)
+
+
+def _canonical_tool_calls(tool_calls: Any) -> Any:
+    """Drop streaming-only fields so DB-rebuilt turns match the in-memory tree.
+
+    Gateway reassembles SSE chunks with ``index`` on each tool_call. llm_proxy
+    records the same call without that key. ``arguments`` may also be a JSON
+    string on one side and a dict on the other after normalize_messages.
+    """
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    out: List[Any] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            out.append(tc)
+            continue
+        item = {k: v for k, v in tc.items() if k != "index"}
+        fn = item.get("function")
+        if isinstance(fn, dict):
+            fn = dict(fn)
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    fn["arguments"] = json.loads(args) if args else {}
+                except json.JSONDecodeError:
+                    pass
+            item["function"] = fn
+        out.append(item)
+    return out
 
 
 @dataclass
@@ -160,6 +190,13 @@ class TrajectoryMaskBuilder:
 
         left_meta = {k: v for k, v in left.items() if k != "content"}
         right_meta = {k: v for k, v in right.items() if k != "content"}
+        if "tool_calls" in left_meta or "tool_calls" in right_meta:
+            left_meta = dict(left_meta)
+            right_meta = dict(right_meta)
+            if "tool_calls" in left_meta:
+                left_meta["tool_calls"] = _canonical_tool_calls(left_meta["tool_calls"])
+            if "tool_calls" in right_meta:
+                right_meta["tool_calls"] = _canonical_tool_calls(right_meta["tool_calls"])
         if left_meta != right_meta:
             return False
 
@@ -478,6 +515,7 @@ class TrajectoryMaskBuilder:
         messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> PreparedPrompt:
+        tools = self.adapter.prepare_tools(tools)
         node, model_input_messages, messages_str, tokens, _images, image_data = self._ensure_path(
             session_id,
             messages,

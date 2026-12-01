@@ -13,6 +13,8 @@ to add a subclass and register it in the factory.
 
 from __future__ import annotations
 
+import copy
+import fnmatch
 import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
@@ -53,10 +55,80 @@ class ChatTemplateAdapter:
         """
         return messages
 
+    def prepare_tools(
+        self,
+        tools: Optional[List[Dict[str, Any]]],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Return the tool schemas rendered into the model prompt.
+
+        The provider-facing request remains unchanged. Deployments can expose
+        a smaller, stable harness to local models while the agent runtime keeps
+        its full tool registry.
+        """
+        if not tools:
+            return tools
+
+        allow_patterns = [
+            value.strip()
+            for value in os.environ.get(
+                "LLM_PROXY_TOOL_ALLOW_PATTERNS", ""
+            ).split(",")
+            if value.strip()
+        ]
+        priority_names = [
+            value.strip()
+            for value in os.environ.get("LLM_PROXY_TOOL_PRIORITY", "").split(",")
+            if value.strip()
+        ]
+        max_description_chars = int(
+            os.environ.get("LLM_PROXY_TOOL_DESCRIPTION_MAX_CHARS", "0") or 0
+        )
+        if not allow_patterns and not priority_names and max_description_chars <= 0:
+            return tools
+
+        prepared: List[Dict[str, Any]] = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            function = tool.get("function")
+            if not isinstance(function, dict):
+                continue
+            name = str(function.get("name") or "")
+            if allow_patterns and not any(
+                fnmatch.fnmatchcase(name, pattern) for pattern in allow_patterns
+            ):
+                continue
+            item = copy.deepcopy(tool)
+            description = item["function"].get("description")
+            if (
+                max_description_chars > 0
+                and isinstance(description, str)
+                and len(description) > max_description_chars
+            ):
+                if max_description_chars <= 3:
+                    item["function"]["description"] = description[:max_description_chars]
+                else:
+                    item["function"]["description"] = (
+                        description[: max_description_chars - 3].rstrip() + "..."
+                    )
+            prepared.append(item)
+
+        priority = {name: index for index, name in enumerate(priority_names)}
+        if priority:
+            prepared.sort(
+                key=lambda tool: priority.get(
+                    str((tool.get("function") or {}).get("name") or ""),
+                    len(priority),
+                )
+            )
+        return prepared
+
     # -- tool call parsing -----------------------------------------------------
 
     def parse_tool_calls(
-        self, assistant_text: str
+        self,
+        assistant_text: str,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[Optional[str], Optional[List[Dict[str, Any]]], Optional[str]]:
         """Parse the model's raw text output into OpenAI ``tool_calls``.
 

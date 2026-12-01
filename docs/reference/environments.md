@@ -3,7 +3,7 @@
 SAfactory v2 treats each environment as an external agent runtime. A runtime is described by:
 
 - an agent config: task rows, dataset, `env_params`, and image;
-- an agent start config: Docker, RJob, or Sandbox startup details for the runtime;
+- an agent start config: Docker or RJob startup details for the runtime;
 - an optional `rule_evaluator.py`: reward conversion after rollout.
 
 The standard environment for onboarding, smoke tests, evaluation, and RL examples is **Geo3K**.
@@ -206,4 +206,4 @@ All adapters should output one JSON result on stdout:
 }
 ```
 
-If the runtime exits non-zero in JSON mode, Docker/RJob/Sandbox runners treat it as a runtime failure even if stdout contains partial output.
+If the runtime exits non-zero in JSON mode, Docker/RJob runners treat it as a runtime failure even if stdout contains partial output.

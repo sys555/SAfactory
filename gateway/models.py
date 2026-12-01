@@ -30,6 +30,7 @@ class GatewaySessionBinding:
     truncate_reason: str | None = None
     stop_response_sent: bool = False
     llm_step_count_by_model: dict[str, int] = field(default_factory=dict)
+    tool_step_count_by_model: dict[str, int] = field(default_factory=dict)
     truncated_models: dict[str, str] = field(default_factory=dict)
     stop_response_sent_models: set[str] = field(default_factory=set)
 
@@ -68,6 +69,14 @@ class GatewaySessionBinding:
         next_count = self.step_count_for(model) + 1
         self.llm_step_count_by_model[model] = next_count
         self.llm_step_count += 1
+        return next_count
+
+    def tool_step_count_for(self, model: str) -> int:
+        return self.tool_step_count_by_model.get(model, 0)
+
+    def increment_tool_step_count(self, model: str, count: int) -> int:
+        next_count = self.tool_step_count_for(model) + count
+        self.tool_step_count_by_model[model] = next_count
         return next_count
 
     def mark_model_truncated(self, model: str, reason: str, truncated_at: datetime) -> None:

@@ -62,6 +62,14 @@ PATCH_EVAL_EVALUATION_TIMEOUT_S=${PATCH_EVAL_EVALUATION_TIMEOUT_S:-3600}
 PATCH_EVAL_SHUTDOWN_TIMEOUT_S=${PATCH_EVAL_SHUTDOWN_TIMEOUT_S:-600}
 PATCH_EVAL_STORAGE_TYPE=${PATCH_EVAL_STORAGE_TYPE:-sqlite}
 
+# Docker endpoint for PatchEval evaluation (apply patch + PoC + unit tests).
+# The evaluator uses the Docker SDK; without DOCKER_HOST it looks for the
+# local /var/run/docker.sock which doesn't exist on this host. Point it at the
+# remote Docker daemon (same as env.rjob.qwen3_6_35b.sh).
+# NOTE: do NOT set DOCKER_TLS_VERIFY — the Docker SDK checks if the env var
+# EXISTS (not its value), so even DOCKER_TLS_VERIFY=0 enables TLS and breaks.
+export DOCKER_HOST="${DOCKER_HOST:-tcp://100.99.17.62:2376}"
+
 # Paths
 PATCH_EVAL_IMAGE_ARCHIVE_DIR=${PATCH_EVAL_IMAGE_ARCHIVE_DIR:-/mnt/shared-storage-user/evobox-share/leishanzhe/dataset/patcheval-images}
 PATCH_EVAL_OFFICIAL_RUNTIME_DIR=${PATCH_EVAL_OFFICIAL_RUNTIME_DIR:-/mnt/shared-storage-user/evobox-share/leishanzhe/dataset/patcheval-runtime}

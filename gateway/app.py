@@ -51,11 +51,58 @@ def _ensure_default_max_tokens(payload: dict[str, Any], default_max_tokens: int)
         payload["max_tokens"] = default_max_tokens
 
 
+def _append_last_step_warning(
+    payload: dict[str, Any], *, step_index: int | None, max_steps: int, warning: str | None
+) -> None:
+    if not warning or max_steps < 1 or step_index != max_steps:
+        return
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return
+    messages = list(messages)
+    if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool":
+        tool_message = dict(messages[-1])
+        if isinstance(tool_message.get("content"), str):
+            tool_message["content"] += f"\n\n{warning}"
+            messages[-1] = tool_message
+        else:
+            messages.append({"role": "user", "content": warning})
+    else:
+        messages.append({"role": "user", "content": warning})
+    payload["messages"] = messages
+
+
+def _tool_calls_in_response(endpoint: str, body: dict[str, Any]) -> int:
+    if endpoint != "chat/completions":
+        return 0
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return 0
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return 0
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, list):
+        return len(tool_calls)
+    return int(isinstance(message.get("function_call"), dict))
+
+
 def _without_beta_query(query: str) -> str | None:
     filtered = [
         (name, value)
         for name, value in parse_qsl(query, keep_blank_values=True)
         if name != "beta"
+    ]
+    return urlencode(filtered, doseq=True) or None
+
+
+def _gemini_query(query: str) -> str | None:
+    # Gemini clients may authenticate with `?key=`. It is an arena principal,
+    # not the provider credential, and must never leave this Gateway.
+    filtered = [
+        (name, value)
+        for name, value in parse_qsl(query, keep_blank_values=True)
+        if name != "key"
     ]
     return urlencode(filtered, doseq=True) or None
 
@@ -248,7 +295,12 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 trace_extra = {"reason": reason, "status_code": 200}
                 return response
 
-            if cfg.max_steps < 0 or binding.step_count_for(ctx.requested_model) < cfg.max_steps:
+            counted_steps = (
+                binding.tool_step_count_for(ctx.requested_model)
+                if cfg.step_count_mode == "tool_calls"
+                else binding.step_count_for(ctx.requested_model)
+            )
+            if cfg.max_steps < 0 or counted_steps < cfg.max_steps:
                 if telemetry.should_reject_new_requests(ctx.session_id):
                     raise AdmissionRejected("telemetry queue is full", 503)
                 with trace.span("select_target_initial"):
@@ -292,6 +344,17 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 trace_extra = {"reason": reason, "status_code": 200}
                 return response
             ctx = replace(ctx, llm_step_index=decision.llm_step_index)
+            if endpoint == "chat/completions":
+                _append_last_step_warning(
+                    payload,
+                    step_index=(
+                        binding.tool_step_count_for(ctx.requested_model) + 1
+                        if cfg.step_count_mode == "tool_calls"
+                        else ctx.llm_step_index
+                    ),
+                    max_steps=cfg.max_steps,
+                    warning=cfg.last_step_warning,
+                )
 
             if target is None:
                 with trace.span("select_target_fallback"):
@@ -325,6 +388,10 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 if endpoint == "messages"
                 else forwarder.build_upstream_headers(target, session_id=ctx.session_id)
             )
+            if cfg.step_count_mode == "tool_calls" and cfg.max_steps >= 0:
+                headers["X-Safactory-Tool-Steps-Remaining"] = str(
+                    cfg.max_steps - binding.tool_step_count_for(ctx.requested_model)
+                )
             with trace.span("request_log_write"):
                 await request_logger.log_request(ctx, binding, target, payload)
             if ctx.is_stream:
@@ -341,7 +408,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                         endpoint,
                         payload,
                         headers,
-                        anthropic_query_string=anthropic_query_string,
+                        query_string=anthropic_query_string,
                     )
                 trace.mark(
                     "upstream_stream_opened",
@@ -389,7 +456,7 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     endpoint,
                     payload,
                     headers,
-                    anthropic_query_string=anthropic_query_string,
+                    query_string=anthropic_query_string,
                 )
             latency_ms = (time.perf_counter() - started) * 1000
             trace.mark(
@@ -433,6 +500,11 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     upstream_latency_ms=result.upstream_latency_ms,
                     request_headers=headers,
                     status_code=result.status_code,
+                )
+            if cfg.step_count_mode == "tool_calls" and result.status_code == 200:
+                binding.increment_tool_step_count(
+                    ctx.requested_model,
+                    _tool_calls_in_response(endpoint, result.body),
                 )
             log.info(
                 "Gateway request complete: request_id=%s session_id=%s model=%s status=%d total_latency_ms=%.2f",
@@ -554,10 +626,40 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             endpoint="responses",
         )
 
+    async def handle_standard_anthropic_messages(request: Request) -> Response:
+        return await handle_standard_inference_request(
+            request,
+            endpoint="messages",
+        )
+
+    async def handle_standard_anthropic_count_tokens(request: Request) -> Response:
+        return await handle_standard_inference_request(
+            request,
+            endpoint="messages/count_tokens",
+        )
+
+    async def handle_standard_gemini_native(
+        model: str,
+        operation: str,
+        request: Request,
+    ) -> Response:
+        if operation not in {"generateContent", "streamGenerateContent", "countTokens"}:
+            raise HTTPException(status_code=404, detail="unsupported Gemini native operation")
+        return await handle_standard_inference_request(
+            request,
+            endpoint=f"v1beta/models/{model}:{operation}",
+            requested_model_override=model,
+            stream_override=operation == "streamGenerateContent",
+            upstream_query_string=_gemini_query(request.url.query),
+        )
+
     async def handle_standard_inference_request(
         request: Request,
         *,
         endpoint: str,
+        requested_model_override: str | None = None,
+        stream_override: bool | None = None,
+        upstream_query_string: str | None = None,
     ) -> Response:
         started = time.perf_counter()
         payload: dict[str, Any] = {}
@@ -581,13 +683,15 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 payload = await request.json()
             if not isinstance(payload, dict):
                 raise ValueError("request body must be a JSON object")
-            _ensure_default_max_tokens(payload, request.app.state.gateway_config.default_max_tokens)
+            native_gemini = endpoint.startswith("v1beta/models/")
+            if endpoint != "messages/count_tokens" and not native_gemini:
+                _ensure_default_max_tokens(payload, request.app.state.gateway_config.default_max_tokens)
 
-            requested_model = payload.get("model")
+            requested_model = requested_model_override or payload.get("model")
             if not isinstance(requested_model, str) or not requested_model:
                 raise ValueError("request body requires a non-empty model field")
 
-            is_stream = bool(payload.get("stream", False))
+            is_stream = bool(payload.get("stream", False)) if stream_override is None else stream_override
             trace.update_context(model=requested_model, stream=is_stream)
             log.info(
                 "Gateway standard request start: endpoint=%s model=%s stream=%s",
@@ -605,7 +709,13 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
             with trace.span("route_acquire"):
                 await router.on_acquire(target.route_model, is_stream=is_stream)
 
-            headers = forwarder.build_upstream_headers(target)
+            if endpoint in {"messages", "messages/count_tokens"}:
+                headers = forwarder.build_anthropic_headers(target, request.headers)
+                upstream_query_string = _without_beta_query(request.url.query)
+            elif native_gemini:
+                headers = forwarder.build_gemini_headers(target, request.headers)
+            else:
+                headers = forwarder.build_upstream_headers(target)
             if is_stream:
                 log.info(
                     "Gateway standard upstream stream open begin: endpoint=%s model=%s",
@@ -613,7 +723,14 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                     requested_model,
                 )
                 with trace.span("upstream_stream_open"):
-                    opened = await _open_stream(forwarder, target, endpoint, payload, headers)
+                    opened = await _open_stream(
+                        forwarder,
+                        target,
+                        endpoint,
+                        payload,
+                        headers,
+                        query_string=upstream_query_string,
+                    )
                 trace.mark(
                     "upstream_stream_opened",
                     status_code=opened.status_code,
@@ -642,7 +759,14 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
                 )
 
             with trace.span("upstream_json_forward"):
-                result = await _forward_json(forwarder, target, endpoint, payload, headers)
+                result = await _forward_json(
+                    forwarder,
+                    target,
+                    endpoint,
+                    payload,
+                    headers,
+                    query_string=upstream_query_string,
+                )
             latency_ms = (time.perf_counter() - started) * 1000
             trace.mark(
                 "upstream_json_complete",
@@ -884,6 +1008,21 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
         methods=["POST"],
     )
     app.add_api_route(
+        f"{standard_openai_root}/messages",
+        handle_standard_anthropic_messages,
+        methods=["POST"],
+    )
+    app.add_api_route(
+        f"{standard_openai_root}/messages/count_tokens",
+        handle_standard_anthropic_count_tokens,
+        methods=["POST"],
+    )
+    app.add_api_route(
+        "/v1beta/models/{model}:{operation}",
+        handle_standard_gemini_native,
+        methods=["POST"],
+    )
+    app.add_api_route(
         f"{session_root}/{{session_id}}/latest-success-step",
         get_latest_success_step,
         methods=["GET"],
@@ -912,14 +1051,16 @@ def create_app(cfg: GatewayConfig | None = None, storage: GatewayStorage | None 
     async def readyz() -> Response:
         if not app.state.gateway_ready:
             return JSONResponse({"status": "draining" if app.state.gateway_draining else "starting"}, status_code=503)
-        return JSONResponse(
-            {
-                "status": "ready",
-                "storage_type": cfg.storage_type,
-                "storage_config": _ready_storage_config(cfg),
-                "max_steps": cfg.max_steps,
-            }
-        )
+        payload: dict[str, Any] = {
+            "status": "ready",
+            "storage_type": cfg.storage_type,
+            "storage_config": _ready_storage_config(cfg),
+            "max_steps": cfg.max_steps,
+        }
+        instance_id = str(os.environ.get("SAFACTORY_GATEWAY_INSTANCE_ID") or "").strip()
+        if instance_id:
+            payload["instance_id"] = instance_id
+        return JSONResponse(payload)
 
     @app.get("/metrics")
     async def metrics() -> Response:
@@ -1004,20 +1145,26 @@ async def _forward_json(
     payload: dict[str, Any],
     headers: dict[str, str],
     *,
-    anthropic_query_string: str | None = None,
+    query_string: str | None = None,
 ):
     if endpoint == "chat/completions":
         return await forwarder.forward_chat(target, payload, headers)
     if endpoint == "responses":
         return await forwarder.forward_responses(target, payload, headers)
     if endpoint == "messages":
-        if anthropic_query_string is None:
+        if query_string is None:
             return await forwarder.forward_anthropic_messages(target, payload, headers)
         return await forwarder.forward_anthropic_messages(
             target,
             payload,
             headers,
-            query_string=anthropic_query_string,
+            query_string=query_string,
+        )
+    if endpoint == "messages/count_tokens":
+        return await forwarder.forward_anthropic_count_tokens(target, payload, headers)
+    if endpoint.startswith("v1beta/models/"):
+        return await forwarder.forward_gemini_native(
+            target, endpoint, payload, headers, query_string=query_string
         )
     raise ValueError(f"unsupported endpoint {endpoint}")
 
@@ -1029,14 +1176,14 @@ async def _open_stream(
     payload: dict[str, Any],
     headers: dict[str, str],
     *,
-    anthropic_query_string: str | None = None,
+    query_string: str | None = None,
 ) -> StreamForwardContext:
     if endpoint == "chat/completions":
         return await forwarder.open_chat_stream(target, payload, headers)
     if endpoint == "responses":
         return await forwarder.open_responses_stream(target, payload, headers)
     if endpoint == "messages":
-        if anthropic_query_string is None:
+        if query_string is None:
             return await forwarder.open_anthropic_messages_stream(
                 target,
                 payload,
@@ -1046,7 +1193,11 @@ async def _open_stream(
             target,
             payload,
             headers,
-            query_string=anthropic_query_string,
+            query_string=query_string,
+        )
+    if endpoint.startswith("v1beta/models/"):
+        return await forwarder.open_gemini_native_stream(
+            target, endpoint, payload, headers, query_string=query_string
         )
     raise ValueError(f"unsupported endpoint {endpoint}")
 
@@ -1071,6 +1222,8 @@ async def _return_synthetic_stop(
         reason=reason,
         max_steps=cfg.max_steps,
         llm_step_count=binding.step_count_for(ctx.requested_model),
+        tool_step_count=binding.tool_step_count_for(ctx.requested_model),
+        step_count_mode=cfg.step_count_mode,
         is_stream=ctx.is_stream,
     )
 
@@ -1083,11 +1236,18 @@ def build_synthetic_stop_response(
     reason: str,
     max_steps: int,
     llm_step_count: int,
+    tool_step_count: int = 0,
+    step_count_mode: str = "requests",
     is_stream: bool = False,
 ) -> Response:
+    counted = (
+        f"{tool_step_count} tool call(s)"
+        if step_count_mode == "tool_calls"
+        else f"{llm_step_count} real LLM request(s)"
+    )
     message = (
         f"SAFACTORY_STOP: {reason}. Session {session_id} model {model} has reached max_steps={max_steps} "
-        f"after {llm_step_count} real LLM request(s). "
+        f"after {counted}. "
         "Stop the task and return final status."
     )
     created = int(time.time())
@@ -1217,6 +1377,7 @@ async def _stream_and_finalize(
     stream_choice_states: dict[int, dict[str, Any]] = {}
     stream_text_parts: list[str] = []
     stream_total_bytes = 0
+    tool_calls_recorded = False
     stream_capture = request_logger.new_stream_capture()
 
     try:
@@ -1255,6 +1416,24 @@ async def _stream_and_finalize(
                     stream_response_body,
                     stream_choice_states,
                 )
+                if (
+                    not tool_calls_recorded
+                    and telemetry.cfg.step_count_mode == "tool_calls"
+                    and status_code == 200
+                    and _stream_completed(stream_response_body)
+                ):
+                    body = _stream_response_body_for_telemetry(
+                        summary=stream_response_body,
+                        choice_states=stream_choice_states,
+                        stream_text="",
+                        stream_total_bytes=0,
+                        stream_truncated=False,
+                    )
+                    binding.increment_tool_step_count(
+                        ctx.requested_model,
+                        _tool_calls_in_response(ctx.endpoint, body),
+                    )
+                    tool_calls_recorded = True
             yield chunk
     except asyncio.CancelledError:
         if _stream_completed(stream_response_body):

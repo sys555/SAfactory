@@ -35,6 +35,29 @@ async def evaluate_rule(
     official_record = official_record if isinstance(official_record, dict) else {}
     language = str(official_record.get("programming_language") or "").strip()
 
+    if request.env_params.get("patcheval_runtime") == "sandbox":
+        # Only the sandbox has the CVE image and its Docker daemon. Never turn
+        # an absent oracle result into a negative training example.
+        if metrics.get("infrastructure_error") or not cve_id or not language:
+            return EvalResult(session_id=request.session_id, eval_id=spec.eval_id,
+                method=spec.method.value, status=EvalStatus.FAILED.value, normalized_score_10=0.0,
+                reason="PatchEval sandbox infrastructure failure or incomplete task",
+                error_text=str(metrics.get("infrastructure_error") or "missing task metadata"))
+        if not patch and metrics.get("oracle_completed") is True:
+            return EvalResult(session_id=request.session_id, eval_id=spec.eval_id,
+                method=spec.method.value, status=EvalStatus.SUCCEEDED.value,
+                raw_score=0.0, normalized_score_10=0.0,
+                reason="Pi produced no patch", artifacts={"bench": "patcheval", "cve_id": cve_id})
+        if (metrics.get("oracle_completed") is not True
+                or not isinstance(metrics.get("strict_success"), bool)
+                or not isinstance(metrics.get("poc_passed"), bool)
+                or (metrics.get("poc_passed") and not isinstance(metrics.get("unit_tests_passed"), bool))
+                or metrics.get("strict_success") != (metrics.get("poc_passed") is True and metrics.get("unit_tests_passed") is True)):
+            return EvalResult(session_id=request.session_id, eval_id=spec.eval_id,
+                method=spec.method.value, status=EvalStatus.FAILED.value, normalized_score_10=0.0,
+                reason="PatchEval sandbox oracle result missing or incomplete")
+        return _fallback_from_runner_metrics(request, spec, metrics, RuntimeError("sandbox oracle"))
+
     # Pre-gate (relaxed): align with PatchEval's native scoring semantics.
     # The official bench has NO upfront rejection of empty/missing patches -- an
     # empty patch flows through the Docker oracle and scores 0 (validation_fail),

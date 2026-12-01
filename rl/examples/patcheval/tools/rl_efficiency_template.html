@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>__TITLE__</title>
+<style>
+:root{--bg:#0f1115;--panel:#171a21;--panel2:#20242d;--text:#f2f4f8;--muted:#aab2c0;--line:#343a46;
+--green:#83c66d;--orange:#f0a35e;--blue:#79a7ff;--red:#ef7777;--purple:#c792ea;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1600px;margin:0 auto;padding:28px}
+h1,h2,h3{margin:0;line-height:1.2}
+h1{font-size:30px}h2{font-size:22px;margin-bottom:4px}h3{font-size:14px;color:var(--muted);font-weight:600}
+p{color:var(--muted);line-height:1.6;font-size:14px}
+code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12px}
+.grid{display:grid;gap:16px}
+.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.c3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.c2{grid-template-columns:1.5fr 1fr}
+.ce{grid-template-columns:repeat(2,minmax(0,1fr))}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+.sv{font-size:28px;font-weight:750;margin-bottom:4px}
+.sl{color:var(--muted);font-size:12px}
+.g{color:var(--green)}.o{color:var(--orange)}.b{color:var(--blue)}.r{color:var(--red)}.p{color:var(--purple)}
+.m{color:var(--muted)}
+.section{margin-top:24px}
+.chart{width:100%;height:300px;display:block}
+.cs{height:220px}
+.legend{display:flex;gap:18px;color:var(--muted);font-size:13px;margin-top:8px;flex-wrap:wrap}
+.legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:999px;margin-right:6px;background:currentColor}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{border-bottom:1px solid var(--line);padding:8px;text-align:right}
+th:first-child,td:first-child{text-align:left}
+th{color:var(--muted);font-weight:600}
+.pill{display:inline-flex;border:1px solid var(--line);border-radius:999px;padding:3px 8px;color:var(--muted);background:var(--panel2);font-size:12px}
+@media(max-width:1000px){.c4,.c3,.c2,.ce{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<header class="grid c2">
+<div>
+<h1>__TITLE__</h1>
+<p>从 timing.jsonl 与 slime.log 的 Timer 事件中提取每步耗时分解、rollout 吞吐、LLM 调用延迟与评测成功率，定位 RL 训练的效率瓶颈。</p>
+<p class="m" style="font-size:12px;margin-top:8px">日志目录：<code>__LOGDIR__</code></p>
+</div>
+<div class="card"><h3>关键观察</h3><p id="kicker"></p></div>
+</header>
+<section class="section grid c4" id="stats"></section>
+<section class="section grid c2">
+<div class="card">
+<h2>每步耗时分解（堆叠条形图）</h2>
+<p>每个 RL step 由 Rollout 采样（train_wait）、权重更新、LogProb 计算、Actor 训练组成。Rollout 采样占绝对大头。</p>
+<svg id="stepStack" class="chart"></svg>
+<div class="legend" id="phaseLegend"></div>
+</div>
+<div class="grid">
+<div class="card"><h2>各阶段总耗时占比</h2><svg id="phasePie" class="chart cs"></svg></div>
+<div class="card"><h2>每步总耗时趋势</h2><svg id="stepTrend" class="chart cs"></svg></div>
+</div>
+</section>
+<section class="section card">
+<h2>实验设置</h2>
+<p>本次 RL run 的关键配置，来自 <code>timing.jsonl</code> 的 <code>rl_config</code> 事件。</p>
+<div id="cfgBox" class="grid c4"></div>
+</section>
+<section class="section grid c2">
+<div class="card">
+<h2>Episode 耗时分布</h2>
+<p>单条轨迹（一个 CVE rollout）从提交到结束的墙钟耗时。长尾是 RL 效率的主要杀手。</p>
+<svg id="epHist" class="chart"></svg>
+<div class="legend"><span class="b">episode 数量</span></div>
+</div>
+<div class="card">
+<h2>LLM 单次调用延迟分布</h2>
+<p>每次 Gateway 模型调用的总延迟。长尾调用会卡住整个 rollout 收敛。</p>
+<svg id="latHist" class="chart"></svg>
+<div class="legend"><span class="o">调用次数</span></div>
+</div>
+</section>
+<section class="section grid c2">
+<div class="card">
+<h2>Token 吞吐（按 LLM step）</h2>
+<p>蓝线 prompt_tokens（输入），绿线 completion_tokens（输出）。输出 token 决定训练信号密度。</p>
+<svg id="tokChart" class="chart"></svg>
+<div class="legend"><span class="b">prompt tokens</span><span class="g">completion tokens</span></div>
+</div>
+<div class="card">
+<h2>评测结果分类</h2>
+<div id="vtBox"></div>
+<p>validation_type 来自 PatchEval 官方评测器。Repair Success 才是真正修复成功。</p>
+</div>
+</section>
+<section class="section card">
+<h2>每步明细表</h2>
+<p>单位：秒。step_total = train_wait + update_weights + train_total（train_total = log_probs + actor_train）。</p>
+<div id="stepTable"></div>
+</section>
+</main>
+<!--JS_HERE-->
+</body>
+</html>

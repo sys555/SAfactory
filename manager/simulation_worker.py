@@ -31,16 +31,20 @@ try:
 except Exception:  # pragma: no cover - import path fixup
     import os as _os
     import sys as _sys
+
     _rl_dir = _os.path.join(_os.environ.get("AIEVOBOX_ROOT", ""), "rl")
     if _rl_dir and _rl_dir not in _sys.path:
         _sys.path.insert(0, _rl_dir)
     try:
         from timing_log import emit as _timing_emit  # type: ignore
     except Exception:
+
         def _timing_emit(*_args: Any, **_kwargs: Any) -> None:  # type: ignore
             return None
 
+
 from .agent_start_client import AgentStartClient
+from .runtime_image_batch import RuntimeImageBatchPool
 from .session_lifecycle import complete_latest_session_step
 from .simulation_lease_pool import SimulationLeasePool
 from .types import (
@@ -66,6 +70,20 @@ def _iso_to_epoch(s: str | None) -> float | None:
         return None
 
 
+def _apply_gateway_truncation(
+    result: SimulationStartResult, status: dict[str, Any]
+) -> None:
+    if not status.get("truncated") or result.status != "succeeded":
+        return
+    reason = str(status.get("truncate_reason") or "gateway step limit reached")
+    result.status = "truncated"
+    result.truncated = True
+    result.terminated = False
+    result.error_text = reason
+    result.metrics = dict(result.metrics or {})
+    result.metrics["gateway_truncate_reason"] = reason
+
+
 class _SimulationCircuitBreaker:
     _TIMEOUT_MARKERS = (
         "timed out",
@@ -77,10 +95,18 @@ class _SimulationCircuitBreaker:
     def __init__(self, cfg: SimulationRunConfig) -> None:
         self.enabled = bool(cfg.circuit_breaker_enabled)
         self.window = max(1, int(cfg.circuit_breaker_window or 1))
-        self.min_samples = max(1, min(self.window, int(cfg.circuit_breaker_min_samples or 1)))
-        self.failure_rate_threshold = min(1.0, max(0.0, float(cfg.circuit_breaker_failure_rate)))
-        self.timeout_rate_threshold = min(1.0, max(0.0, float(cfg.circuit_breaker_timeout_rate)))
-        self.consecutive_timeout_limit = max(1, int(cfg.circuit_breaker_consecutive_timeouts or 1))
+        self.min_samples = max(
+            1, min(self.window, int(cfg.circuit_breaker_min_samples or 1))
+        )
+        self.failure_rate_threshold = min(
+            1.0, max(0.0, float(cfg.circuit_breaker_failure_rate))
+        )
+        self.timeout_rate_threshold = min(
+            1.0, max(0.0, float(cfg.circuit_breaker_timeout_rate))
+        )
+        self.consecutive_timeout_limit = max(
+            1, int(cfg.circuit_breaker_consecutive_timeouts or 1)
+        )
         self._samples: deque[tuple[bool, bool]] = deque(maxlen=self.window)
         self._consecutive_timeouts = 0
         self._opened = asyncio.Event()
@@ -108,7 +134,9 @@ class _SimulationCircuitBreaker:
             if self._opened.is_set():
                 return False
             self._samples.append((failed, timed_out))
-            self._consecutive_timeouts = self._consecutive_timeouts + 1 if timed_out else 0
+            self._consecutive_timeouts = (
+                self._consecutive_timeouts + 1 if timed_out else 0
+            )
 
             reason = self._evaluate_locked()
             if not reason:
@@ -158,6 +186,41 @@ class _SimulationCircuitBreaker:
         return any(marker in text for marker in cls._TIMEOUT_MARKERS)
 
 
+class _GroupFillGate:
+    """Stop new submits once a group already has enough finished samples.
+
+    The count matches what the rollout buffer will ingest: one increment per
+    successful ``mark_environment_finished``. Failures are not counted, and
+    episodes already past submit are left running.
+    """
+
+    def __init__(self, target: int) -> None:
+        self.target = max(0, int(target or 0))
+        self._counts: Dict[str, int] = {}
+        self._lock = asyncio.Lock()
+
+    def enabled(self) -> bool:
+        return self.target > 0
+
+    async def is_full(self, group_id: str) -> bool:
+        if not self.enabled() or not group_id:
+            return False
+        async with self._lock:
+            return self._counts.get(group_id, 0) >= self.target
+
+    async def record_finished(self, group_id: str) -> int:
+        if not self.enabled() or not group_id:
+            return 0
+        async with self._lock:
+            count = self._counts.get(group_id, 0) + 1
+            self._counts[group_id] = count
+            return count
+
+    async def finished_count(self, group_id: str) -> int:
+        async with self._lock:
+            return self._counts.get(group_id, 0)
+
+
 class SimulationWorkerGroup:
     def __init__(
         self,
@@ -177,6 +240,9 @@ class SimulationWorkerGroup:
         self.evaluation_service = evaluation_service
         self.reward_committer = reward_committer
         self.worker_count = self._derive_worker_count()
+        self.lease_pool = RuntimeImageBatchPool(
+            lease_pool, agent_start_client, size=self.worker_count, job_id=cfg.job_id
+        )
         self._results: Dict[str, SimulationStartResult] = {}
         self._results_lock = asyncio.Lock()
         self._circuit_breaker = _SimulationCircuitBreaker(cfg)
@@ -184,43 +250,52 @@ class SimulationWorkerGroup:
         # released). Used for the periodic active_envs timing snapshot.
         self._active_episodes = 0
         self._active_lock = asyncio.Lock()
+        self._group_fill = _GroupFillGate(int(getattr(cfg, "rl_group_size", 0) or 0))
 
     async def run_all(self) -> SimulationRunSummary:
         log.info(
-            "simulation workers starting: warm_pool_size=%d workers=%d",
+            "simulation workers starting: warm_pool_size=%d workers=%d group_fill_target=%d",
             self.lease_pool.pool_size,
             self.worker_count,
+            self._group_fill.target,
         )
-        tasks = [
-            asyncio.create_task(self._worker_loop(worker_id), name=f"simulation-worker-{worker_id}")
+        worker_tasks = [
+            asyncio.create_task(
+                self._worker_loop(worker_id), name=f"simulation-worker-{worker_id}"
+            )
             for worker_id in range(self.worker_count)
         ]
         # Periodic snapshot of concurrent active episodes for capacity /
         # GPU-ratio analysis (env pods vs inference GPUs).
-        snapshot_task = asyncio.create_task(self._active_snapshot_loop(), name="active-envs-snapshot")
-        tasks.append(snapshot_task)
+        snapshot_task = asyncio.create_task(
+            self._active_snapshot_loop(), name="active-envs-snapshot"
+        )
         cancelled = False
         try:
-            await asyncio.gather(*tasks)
+            await asyncio.gather(*worker_tasks)
         except asyncio.CancelledError:
             cancelled = True
-            for task in tasks:
+            for task in worker_tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
             raise
         except Exception:
-            for task in tasks:
+            for task in worker_tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
             raise
+        finally:
+            snapshot_task.cancel()
+            await asyncio.gather(snapshot_task, return_exceptions=True)
 
         async with self._results_lock:
             results = dict(self._results)
+        pool_stalled = getattr(self.lease_pool, "stop_reason", "") == "pool_stalled"
 
         if not results:
             return SimulationRunSummary(
                 job_id=self.cfg.job_id,
-                status="failed_no_episodes",
+                status="failed_pool_stalled" if pool_stalled else "failed_no_episodes",
                 total_episodes=0,
                 succeeded_episodes=0,
                 truncated_episodes=0,
@@ -229,11 +304,17 @@ class SimulationWorkerGroup:
                 results={},
             )
 
-        succeeded = sum(1 for result in results.values() if result.status == "succeeded")
-        truncated = sum(1 for result in results.values() if result.status == "truncated")
+        succeeded = sum(
+            1 for result in results.values() if result.status == "succeeded"
+        )
+        truncated = sum(
+            1 for result in results.values() if result.status == "truncated"
+        )
         failed = len(results) - succeeded - truncated
         if cancelled:
             status = "cancelled"
+        elif pool_stalled:
+            status = "failed_pool_stalled"
         elif failed:
             status = "completed_with_failures"
         elif truncated:
@@ -253,7 +334,9 @@ class SimulationWorkerGroup:
 
     async def _active_snapshot_loop(self) -> None:
         """Emit periodic active-env snapshots for capacity / GPU-ratio analysis."""
-        interval = float(os.environ.get("SAFACTORY_ACTIVE_SNAPSHOT_INTERVAL_S", "10") or 10)
+        interval = float(
+            os.environ.get("SAFACTORY_ACTIVE_SNAPSHOT_INTERVAL_S", "10") or 10
+        )
         try:
             while True:
                 await asyncio.sleep(interval)
@@ -290,8 +373,7 @@ class SimulationWorkerGroup:
                 return
 
             agent_key = f"{lease.agent_name}_{lease.agent_id}"
-            async with self._active_lock:
-                self._active_episodes += 1
+            counted_active = False
             trace.update_context(
                 agent_key=agent_key,
                 agent_name=lease.agent_name,
@@ -299,7 +381,9 @@ class SimulationWorkerGroup:
                 group_id=lease.group_id,
                 row_id=lease.row_id,
                 runtime=lease.runtime,
-                resource_name=lease.resource_name or lease.container_name or lease.container_id,
+                resource_name=lease.resource_name
+                or lease.container_name
+                or lease.container_id,
                 reuse_container=lease.reuse_container,
             )
             started = time.perf_counter()
@@ -309,6 +393,14 @@ class SimulationWorkerGroup:
             cancelled = False
             gateway_finalized = self.gateway_client is None
             try:
+                if not lease.runtime_config.get(
+                    "runtime_image_cache_batch_id"
+                ) and await self._group_fill.is_full(lease.group_id):
+                    await self._skip_filled_group(lease, worker_id, trace)
+                    continue
+                async with self._active_lock:
+                    self._active_episodes += 1
+                counted_active = True
                 log.debug(
                     "worker=%d acquired agent=%s runtime=%s resource=%s reuse=%s",
                     worker_id,
@@ -328,11 +420,12 @@ class SimulationWorkerGroup:
                     record_mode=request.record_mode,
                 )
                 with trace.span("agent_rollout"):
-                    result = await self._run_one_episode(lease, session, request, worker_id)
+                    result = await self._run_one_episode(
+                        lease, session, request, worker_id
+                    )
                 metrics = result.metrics if isinstance(result.metrics, dict) else {}
                 if result.truncated or str(metrics.get("timeout_layer") or "") in {
                     "docker_exec",
-                    "sandbox_command",
                     "rjob_wait_terminal",
                 }:
                     result.status = "truncated"
@@ -358,13 +451,17 @@ class SimulationWorkerGroup:
 
                 if not gateway_finalized:
                     result.status = "failed"
-                    result.error_text = result.error_text or "gateway session finalization failed"
+                    result.error_text = (
+                        result.error_text or "gateway session finalization failed"
+                    )
                     release_reusable = False
                 elif completion_mode == "abort":
                     release_reusable = False
                 elif result.truncated:
                     if self.reward_committer is None:
-                        raise RuntimeError("reward committer is required for truncated sessions")
+                        raise RuntimeError(
+                            "reward committer is required for truncated sessions"
+                        )
                     with trace.span("reward_commit_truncated"):
                         await self.reward_committer.commit(
                             session_id=result.session_id,
@@ -381,9 +478,13 @@ class SimulationWorkerGroup:
                         await self._mark_environment_finished_and_clean_gateway(
                             lease.agent_id,
                             result.session_id,
+                            lease.group_id,
                         )
                     release_reusable = False
-                elif self.evaluation_service is not None and self.reward_committer is not None:
+                elif (
+                    self.evaluation_service is not None
+                    and self.reward_committer is not None
+                ):
                     with trace.span("eval_discover_rule"):
                         public_env_params = materialize_dataset_env_params(
                             strip_internal_env_params(lease.env_params)
@@ -393,10 +494,14 @@ class SimulationWorkerGroup:
                             env_root=self.cfg.agent_root,
                         )
                     if eval_spec is not None:
-                        _eval_timeout = float(lease.env_params.get("rule_evaluator_timeout_s") or 0)
+                        _eval_timeout = float(
+                            lease.env_params.get("rule_evaluator_timeout_s") or 0
+                        )
                         if _eval_timeout > 0:
                             eval_spec.timeout_s = _eval_timeout
-                    trace.mark("eval_spec_resolved", eval_spec_found=eval_spec is not None)
+                    trace.mark(
+                        "eval_spec_resolved", eval_spec_found=eval_spec is not None
+                    )
                     if eval_spec is not None:
                         log.debug(
                             "worker=%d agent=%s rule evaluator resolved: %s",
@@ -405,7 +510,11 @@ class SimulationWorkerGroup:
                             eval_spec.eval_id,
                         )
                     else:
-                        log.debug("worker=%d agent=%s has no rule evaluator; skip evaluation", worker_id, agent_key)
+                        log.debug(
+                            "worker=%d agent=%s has no rule evaluator; skip evaluation",
+                            worker_id,
+                            agent_key,
+                        )
 
                     if eval_spec is not None:
                         eval_request = EvalRequest(
@@ -418,7 +527,9 @@ class SimulationWorkerGroup:
                         )
                         _eval_started = time.perf_counter()
                         with trace.span("evaluation_service"):
-                            eval_result = await self.evaluation_service.evaluate(eval_request)
+                            eval_result = await self.evaluation_service.evaluate(
+                                eval_request
+                            )
                         _eval_elapsed = time.perf_counter() - _eval_started
                         result.metrics = dict(result.metrics or {})
                         result.metrics["eval_elapsed_s"] = round(_eval_elapsed, 3)
@@ -429,7 +540,11 @@ class SimulationWorkerGroup:
                         # Rule-evaluator timing: for PatchEval this is the
                         # apply-patch + PoC + unit-test cost, which for
                         # compiled CVE projects can dominate the episode.
-                        _eval_artifacts = eval_result.artifacts if isinstance(eval_result.artifacts, dict) else {}
+                        _eval_artifacts = (
+                            eval_result.artifacts
+                            if isinstance(eval_result.artifacts, dict)
+                            else {}
+                        )
                         _patch = _eval_artifacts.get("patch") or ""
                         _patch_lines = _patch.count("\n") + 1 if _patch else 0
                         _timing_emit(
@@ -461,16 +576,20 @@ class SimulationWorkerGroup:
                                 await self._mark_environment_finished_and_clean_gateway(
                                     lease.agent_id,
                                     result.session_id,
+                                    lease.group_id,
                                 )
                         else:
                             result.status = "failed"
-                            result.error_text = eval_result.error_text or eval_result.reason
-                        release_reusable = result.status == "succeeded" and eval_result.status == "succeeded"
+                            result.error_text = (
+                                eval_result.error_text or eval_result.reason
+                            )
+                        release_reusable = (
+                            result.status == "succeeded"
+                            and eval_result.status == "succeeded"
+                        )
                     else:
                         result.status = "failed"
-                        result.error_text = (
-                            f"rule evaluator not found for environment {lease.agent_name!r}"
-                        )
+                        result.error_text = f"rule evaluator not found for environment {lease.agent_name!r}"
                         release_reusable = False
                 else:
                     await complete_latest_session_step(
@@ -482,6 +601,7 @@ class SimulationWorkerGroup:
                     await self._mark_environment_finished_and_clean_gateway(
                         lease.agent_id,
                         result.session_id,
+                        lease.group_id,
                     )
                     release_reusable = None
 
@@ -491,14 +611,38 @@ class SimulationWorkerGroup:
             except asyncio.CancelledError:
                 cancelled = True
                 release_reusable = False
-                trace.update_context(error_type="CancelledError", error="worker task cancelled")
+                trace.update_context(
+                    error_type="CancelledError", error="worker task cancelled"
+                )
+                _timing_emit(
+                    "episode_cancelled",
+                    worker_id=worker_id,
+                    env_name=lease.agent_name,
+                    agent_id=lease.agent_id,
+                    group_id=lease.group_id,
+                    session_id=session.session_id if session is not None else None,
+                    runtime=lease.runtime,
+                    resource_name=lease.resource_name
+                    or lease.container_name
+                    or lease.container_id,
+                    elapsed_s=round(time.perf_counter() - started, 3),
+                    reason="rollout_batch_sealed_or_launcher_shutdown",
+                )
                 raise
             except Exception as exc:
                 trace.update_context(error_type=type(exc).__name__, error=str(exc))
-                log.warning("worker=%d agent=%s failed before summary: %s", worker_id, agent_key, exc, exc_info=True)
+                log.warning(
+                    "worker=%d agent=%s failed before summary: %s",
+                    worker_id,
+                    agent_key,
+                    exc,
+                    exc_info=True,
+                )
                 if result is None:
                     result = SimulationStartResult(
-                        session_id=session.session_id if session is not None else lease.agent_id,
+                        session_id=session.session_id
+                        if session is not None
+                        else lease.agent_id,
                         status="failed",
                         total_reward=None,
                         step_count=0,
@@ -518,15 +662,26 @@ class SimulationWorkerGroup:
                 try:
                     if result is not None:
                         with trace.span("record_circuit_result"):
-                            await self._record_circuit_result(result, worker_id=worker_id, agent_key=agent_key)
+                            await self._record_circuit_result(
+                                result, worker_id=worker_id, agent_key=agent_key
+                            )
                     with trace.span("lease_pool_done"):
-                        await self.lease_pool.done(lease, result, reusable=release_reusable)
+                        await self.lease_pool.done(
+                            lease, result, reusable=release_reusable
+                        )
                 except Exception as exc:
-                    trace.update_context(release_error_type=type(exc).__name__, release_error=str(exc))
-                    log.exception("worker=%d agent=%s critical error in lease_pool.done()", worker_id, agent_key)
+                    trace.update_context(
+                        release_error_type=type(exc).__name__, release_error=str(exc)
+                    )
+                    log.exception(
+                        "worker=%d agent=%s critical error in lease_pool.done()",
+                        worker_id,
+                        agent_key,
+                    )
                 finally:
-                    async with self._active_lock:
-                        self._active_episodes = max(0, self._active_episodes - 1)
+                    if counted_active:
+                        async with self._active_lock:
+                            self._active_episodes = max(0, self._active_episodes - 1)
                 if cancelled:
                     trace.update_context(final_status="cancelled")
                     trace.emit_summary(status="cancelled")
@@ -582,12 +737,15 @@ class SimulationWorkerGroup:
                     env_name=lease.agent_name,
                     agent_id=lease.agent_id,
                     group_id=lease.group_id,
-                    session_id=session.session_id if session is not None else lease.agent_id,
+                    session_id=session.session_id
+                    if session is not None
+                    else lease.agent_id,
                     runtime=lease.runtime,
                     status=result.status,
                     reward=result.total_reward,
                     step_count=result.step_count,
                     truncated=bool(result.truncated),
+                    error_text=self._tail(result.error_text or ""),
                     episode_elapsed_s=round(elapsed, 3),
                     rjob_submit_ms=ep_metrics.get("rjob_submit_ms"),
                     rjob_wait_terminal_ms=ep_metrics.get("rjob_wait_terminal_ms"),
@@ -612,7 +770,9 @@ class SimulationWorkerGroup:
                     eval_elapsed_s=ep_metrics.get("eval_elapsed_s"),
                 )
 
-    async def _acquire_lease_or_stop(self, worker_id: int) -> SimulationAgentLease | None:
+    async def _acquire_lease_or_stop(
+        self, worker_id: int
+    ) -> SimulationAgentLease | None:
         del worker_id
         if self._circuit_breaker.is_open():
             return None
@@ -728,8 +888,13 @@ class SimulationWorkerGroup:
                 status = await self.gateway_client.get_session_status(result.session_id)
                 if isinstance(status, dict):
                     result.metrics = dict(result.metrics or {})
-                    result.metrics["gw_first_seen_ts"] = _iso_to_epoch(status.get("first_seen_at"))
-                    result.metrics["gw_closed_ts"] = _iso_to_epoch(status.get("closed_at"))
+                    result.metrics["gw_first_seen_ts"] = _iso_to_epoch(
+                        status.get("first_seen_at")
+                    )
+                    result.metrics["gw_closed_ts"] = _iso_to_epoch(
+                        status.get("closed_at")
+                    )
+                    _apply_gateway_truncation(result, status)
             except Exception as exc:
                 log.debug(
                     "worker=%d agent=%s gateway session status fetch failed: %s",
@@ -750,12 +915,38 @@ class SimulationWorkerGroup:
             )
             return False
 
+    async def _skip_filled_group(
+        self,
+        lease: SimulationAgentLease,
+        worker_id: int,
+        trace: PerfTrace,
+    ) -> None:
+        finished = await self._group_fill.finished_count(lease.group_id)
+        log.info(
+            "worker=%d group=%s already has %d finished samples (target=%d); not submitting env=%s",
+            worker_id,
+            lease.group_id,
+            finished,
+            self._group_fill.target,
+            lease.agent_id,
+        )
+        trace.update_context(final_status="skipped_group_full", group_finished=finished)
+        trace.emit_summary(status="skipped_group_full")
+
     async def _mark_environment_finished_and_clean_gateway(
         self,
         env_id: str,
         session_id: str,
+        group_id: str = "",
     ) -> None:
         await self.data_manager.mark_environment_finished(env_id)
+        finished = await self._group_fill.record_finished(group_id)
+        if finished == self._group_fill.target:
+            log.info(
+                "group=%s reached %d finished samples; further copies will not be submitted",
+                group_id,
+                finished,
+            )
         if self.gateway_client is None:
             return
         try:
@@ -783,7 +974,6 @@ class SimulationWorkerGroup:
             return "seal"
         if str(metrics.get("timeout_layer") or "") in {
             "docker_exec",
-            "sandbox_command",
             "rjob_wait_terminal",
         }:
             return "seal"
@@ -858,4 +1048,4 @@ class SimulationWorkerGroup:
 
     @staticmethod
     def _tail(value: str, limit: int = 1000) -> str:
-        return (value or "").strip()[-int(limit):]
+        return (value or "").strip()[-int(limit) :]

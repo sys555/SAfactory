@@ -4,6 +4,7 @@ import asyncio
 import base64
 import inspect
 import logging
+import random
 import re
 import time
 from pathlib import Path
@@ -18,7 +19,16 @@ from .base import ClusterBackend
 
 log = logging.getLogger("clusters.rjob_cluster")
 
-RJOB_RUNNING_STATUSES = {"Created", "Pending", "Starting", "Running", "Inqueue", "Restarting", "Killing", "Deleting"}
+RJOB_RUNNING_STATUSES = {
+    "Created",
+    "Pending",
+    "Starting",
+    "Running",
+    "Inqueue",
+    "Restarting",
+    "Killing",
+    "Deleting",
+}
 RJOB_SUCCEEDED_STATUSES = {"Succeeded"}
 RJOB_FAILED_STATUSES = {"Failed", "Stopped", "Killed"}
 
@@ -42,7 +52,9 @@ class RJobClusterBackend(ClusterBackend):
         self._cluster_cfg = dict(cluster_cfg or {})
         self._rjob_cfg = dict(self._cluster_cfg.get("rjob", {}) or {})
         self._env_types = dict(self._cluster_cfg.get("env_types", {}) or {})
-        self.startup_concurrency = max(1, int(self._rjob_cfg.get("submit_concurrency", 0) or 1))
+        self.startup_concurrency = max(
+            1, int(self._rjob_cfg.get("submit_concurrency", 0) or 1)
+        )
         self._clients: Dict[tuple[Any, ...], Any] = {}
 
     async def start(self, plan: BindingPlan) -> None:
@@ -53,7 +65,9 @@ class RJobClusterBackend(ClusterBackend):
             docker_cfg = self._docker_cfg_for_env(env_name)
             rjob_cfg = self._rjob_cfg_for_env(env_name)
             self._validate_mounts(env_name, docker_cfg, rjob_cfg)
-        log.debug("RJob cluster backend ready for %d agent image(s)", len(plan.env_to_image))
+        log.debug(
+            "RJob cluster backend ready for %d agent image(s)", len(plan.env_to_image)
+        )
 
     async def allocate(
         self,
@@ -70,18 +84,33 @@ class RJobClusterBackend(ClusterBackend):
         self._validate_mounts(env_name, docker_cfg, rjob_cfg)
 
         run_command = str(
-            rjob_cfg.get("run_command") or docker_cfg.get("run_command") or _DEFAULT_RUN_COMMAND
+            rjob_cfg.get("run_command")
+            or docker_cfg.get("run_command")
+            or _DEFAULT_RUN_COMMAND
         ).strip()
         if not run_command:
-            raise RuntimeError(f"RJob lease for {env_name}/{env_id} is missing run_command")
+            raise RuntimeError(
+                f"RJob lease for {env_name}/{env_id} is missing run_command"
+            )
 
-        workdir = str(rjob_cfg.get("workdir") or docker_cfg.get("workdir") or "").strip()
-        result_mode = str(
-            rjob_cfg.get("result_mode") or docker_cfg.get("result_mode") or docker_cfg.get("run_result_mode") or "json"
-        ).strip().lower()
+        workdir = str(
+            rjob_cfg.get("workdir") or docker_cfg.get("workdir") or ""
+        ).strip()
+        result_mode = (
+            str(
+                rjob_cfg.get("result_mode")
+                or docker_cfg.get("result_mode")
+                or docker_cfg.get("run_result_mode")
+                or "json"
+            )
+            .strip()
+            .lower()
+        )
 
         runtime_config = dict(rjob_cfg)
-        runtime_config["env"] = merge_env_dicts(docker_cfg.get("env"), rjob_cfg.get("env"))
+        runtime_config["env"] = merge_env_dicts(
+            docker_cfg.get("env"), rjob_cfg.get("env")
+        )
         runtime_config["docker_volumes"] = list(docker_cfg.get("volumes", []) or [])
         runtime_config["embedded_files"] = _merge_embedded_files(docker_cfg, rjob_cfg)
 
@@ -128,8 +157,12 @@ class RJobClusterBackend(ClusterBackend):
         requests_cfg = dict(cfg.get("requests") or {})
 
         resources = self._build_resources(symbols, resources_cfg)
-        requests = self._build_resources(symbols, requests_cfg) if requests_cfg else None
-        image_pull_policy = self._coerce_enum(symbols.get("ImagePullPolicy"), cfg.get("image_pull_policy"))
+        requests = (
+            self._build_resources(symbols, requests_cfg) if requests_cfg else None
+        )
+        image_pull_policy = self._coerce_enum(
+            symbols.get("ImagePullPolicy"), cfg.get("image_pull_policy")
+        )
         run_command = self._command_with_embedded_files(cfg, lease.run_command)
 
         container_kwargs: Dict[str, Any] = {
@@ -154,6 +187,9 @@ class RJobClusterBackend(ClusterBackend):
             "containers": [container],
             "environments": env,
         }
+        affinity = self._build_affinity(symbols, cfg.get("affinity"))
+        if affinity is not None:
+            template_kwargs["affinity"] = affinity
         if lease.workdir:
             template_kwargs["working_dir"] = lease.workdir
         if cfg.get("before_script"):
@@ -168,10 +204,14 @@ class RJobClusterBackend(ClusterBackend):
             "replicas": int(cfg.get("replicas", 1) or 1),
             "template": template,
         }
-        restart_policy = self._coerce_enum(symbols.get("RestartPolicy"), cfg.get("restart_policy") or "Never")
+        restart_policy = self._coerce_enum(
+            symbols.get("RestartPolicy"), cfg.get("restart_policy") or "Never"
+        )
         if restart_policy is not None:
             task_kwargs["restart_policy"] = restart_policy
-        private_machine = self._coerce_enum(symbols.get("PrivateMachine"), cfg.get("private_machine"))
+        private_machine = self._coerce_enum(
+            symbols.get("PrivateMachine"), cfg.get("private_machine")
+        )
         if private_machine is not None:
             task_kwargs["private_machine"] = private_machine
         for key in (
@@ -195,8 +235,16 @@ class RJobClusterBackend(ClusterBackend):
             task_kwargs["labels"] = dict(cfg.get("labels") or {})
         task = _make(symbols["Task"], **task_kwargs)
 
-        spec_kwargs: Dict[str, Any] = {"tasks": {str(cfg.get("task_name") or "main"): task}}
-        for key in ("preemptible", "gang_start", "host_network", "enable_sshd", "topo_group"):
+        spec_kwargs: Dict[str, Any] = {
+            "tasks": {str(cfg.get("task_name") or "main"): task}
+        }
+        for key in (
+            "preemptible",
+            "gang_start",
+            "host_network",
+            "enable_sshd",
+            "topo_group",
+        ):
             if key in cfg:
                 spec_kwargs[key] = cfg[key]
         if cfg.get("auto_delete_duration"):
@@ -229,7 +277,9 @@ class RJobClusterBackend(ClusterBackend):
         metadata = _make(symbols["Metadata"], **metadata_kwargs)
         return _make(symbols["Job"], metadata=metadata, spec=spec)
 
-    async def submit_job(self, client: Any, job: Any, submit_kwargs: Dict[str, Any]) -> str:
+    async def submit_job(
+        self, client: Any, job: Any, submit_kwargs: Dict[str, Any]
+    ) -> str:
         submit = client.submit
         compatible_kwargs = dict(submit_kwargs)
         if "top" not in inspect.signature(submit).parameters:
@@ -244,9 +294,13 @@ class RJobClusterBackend(ClusterBackend):
         *,
         timeout_s: float,
         poll_interval_s: float,
+        starting_timeout_s: float | None = None,
+        running_timeout_s: float | None = None,
         trace: PerfTrace | None = None,
     ) -> tuple[str, int]:
         deadline = time.monotonic() + max(1.0, float(timeout_s))
+        starting_since: float | None = None
+        running_since: float | None = None
         unknown_count = 0
         poll_count = 0
         last_status = ""
@@ -256,6 +310,7 @@ class RJobClusterBackend(ClusterBackend):
         submit_to_running_ms: float | None = None
         while True:
             status = await self._get_status(client, job_name)
+            now = time.monotonic()
             poll_count += 1
             elapsed_ms = round((time.perf_counter() - wait_started) * 1000, 3)
             if status != "Unknown" and first_status_ms is None:
@@ -279,8 +334,16 @@ class RJobClusterBackend(ClusterBackend):
                         job_name=job_name,
                         submit_to_starting_ms=submit_to_starting_ms,
                     )
-                    trace.update_context(rjob_submit_to_starting_ms=submit_to_starting_ms)
+                    trace.update_context(
+                        rjob_submit_to_starting_ms=submit_to_starting_ms
+                    )
+            if status == "Starting":
+                if starting_since is None:
+                    starting_since = now
+            else:
+                starting_since = None
             if status == "Running" and submit_to_running_ms is None:
+                running_since = now
                 submit_to_running_ms = elapsed_ms
                 # Absolute epoch seconds at the moment the RJob entered Running.
                 # Joined with rjob_submit_ts to derive cluster queue time
@@ -307,7 +370,12 @@ class RJobClusterBackend(ClusterBackend):
                         job_name=job_name,
                         submit_to_status_ms=elapsed_ms,
                     )
-                log.info("RJob status changed: name=%s status=%s poll_count=%d", job_name, status, poll_count)
+                log.info(
+                    "RJob status changed: name=%s status=%s poll_count=%d",
+                    job_name,
+                    status,
+                    poll_count,
+                )
                 last_status = status
             if status in RJOB_SUCCEEDED_STATUSES or status in RJOB_FAILED_STATUSES:
                 return status, poll_count
@@ -315,23 +383,52 @@ class RJobClusterBackend(ClusterBackend):
                 unknown_count += 1
                 if unknown_count >= 5:
                     return status, poll_count
-            if time.monotonic() >= deadline:
+            starting_timed_out = (
+                starting_timeout_s is not None
+                and starting_timeout_s > 0
+                and starting_since is not None
+                and now - starting_since >= starting_timeout_s
+            )
+            running_timed_out = (
+                running_timeout_s is not None
+                and running_timeout_s > 0
+                and running_since is not None
+                and now - running_since >= running_timeout_s
+            )
+            if starting_timed_out or running_timed_out or now >= deadline:
+                if starting_timed_out:
+                    active_timeout_s = starting_timeout_s
+                    reason = "stuck in Starting"
+                elif running_timed_out:
+                    active_timeout_s = running_timeout_s
+                    reason = "exceeded Running limit"
+                else:
+                    active_timeout_s = timeout_s
+                    reason = "timed out"
                 if trace is not None:
                     trace.mark(
                         "wait_terminal.timeout",
                         last_status=status,
                         poll_count=poll_count,
-                        timeout_s=timeout_s,
+                        timeout_s=active_timeout_s,
                     )
-                exc = TimeoutError(f"RJob {job_name} timed out after {timeout_s:.1f}s; last_status={status}")
+                exc = TimeoutError(
+                    f"RJob {job_name} {reason} after {active_timeout_s:.1f}s; last_status={status}"
+                )
                 exc.last_status = status  # type: ignore[attr-defined]
                 exc.poll_count = poll_count  # type: ignore[attr-defined]
                 raise exc
             if status not in RJOB_RUNNING_STATUSES and status != "Unknown":
-                log.warning("RJob %s returned unrecognized status=%s; keep polling", job_name, status)
+                log.warning(
+                    "RJob %s returned unrecognized status=%s; keep polling",
+                    job_name,
+                    status,
+                )
             await asyncio.sleep(max(0.1, float(poll_interval_s)))
 
-    async def logs_text(self, client: Any, job_name: str, *, suppress_errors: bool = False) -> str:
+    async def logs_text(
+        self, client: Any, job_name: str, *, suppress_errors: bool = False
+    ) -> str:
         try:
             raw = await asyncio.to_thread(client.logs_rjob, job_name)
         except Exception:
@@ -357,15 +454,31 @@ class RJobClusterBackend(ClusterBackend):
     ) -> None:
         if not bool(cfg.get("cleanup_on_finish", True)):
             return
-        if terminal_status in RJOB_FAILED_STATUSES and bool(cfg.get("keep_failed_jobs", False)):
-            log.info("keeping failed RJob for debugging: %s status=%s", job_name, terminal_status)
+        if terminal_status in RJOB_FAILED_STATUSES and bool(
+            cfg.get("keep_failed_jobs", False)
+        ):
+            log.info(
+                "keeping failed RJob for debugging: %s status=%s",
+                job_name,
+                terminal_status,
+            )
             return
         try:
-            await asyncio.to_thread(client.delete, [job_name], async_=True)
-        except TypeError:
-            await asyncio.to_thread(client.delete, [job_name])
+            removed = await self.force_cleanup_job(
+                client,
+                job_name,
+                timeout_s=max(
+                    1.0, float(cfg.get("cleanup_timeout_s", 30.0) or 30.0)
+                ),
+                poll_interval_s=max(
+                    0.1,
+                    float(cfg.get("cleanup_poll_interval_s", 1.0) or 1.0),
+                ),
+            )
+            if not removed:
+                log.info("RJob already absent during cleanup: %s", job_name)
         except Exception:
-            log.warning("RJob delete failed for %s", job_name, exc_info=True)
+            log.warning("RJob cleanup failed for %s", job_name, exc_info=True)
 
     async def cleanup_resume_session(
         self,
@@ -387,7 +500,9 @@ class RJobClusterBackend(ClusterBackend):
             if await self.force_cleanup_job(
                 client,
                 job_name,
-                timeout_s=max(1.0, float(cfg.get("resume_cleanup_timeout_s", 120.0) or 120.0)),
+                timeout_s=max(
+                    1.0, float(cfg.get("resume_cleanup_timeout_s", 120.0) or 120.0)
+                ),
                 poll_interval_s=max(
                     0.1,
                     float(cfg.get("resume_cleanup_poll_interval_s", 1.0) or 1.0),
@@ -409,8 +524,11 @@ class RJobClusterBackend(ClusterBackend):
         if not exists:
             return False
 
-        log.info("cleaning stale RJob before resume: name=%s status=%s", job_name, status)
-        if status not in RJOB_SUCCEEDED_STATUSES | RJOB_FAILED_STATUSES | {"Killing", "Deleting"}:
+        log.info("cleaning RJob: name=%s status=%s", job_name, status)
+        if status not in RJOB_SUCCEEDED_STATUSES | RJOB_FAILED_STATUSES | {
+            "Killing",
+            "Deleting",
+        }:
             await self.stop_job(client, job_name)
 
         if status != "Deleting":
@@ -423,7 +541,7 @@ class RJobClusterBackend(ClusterBackend):
         while True:
             exists, status = await self._get_job_status(client, job_name)
             if not exists:
-                log.info("stale RJob removed before resume: name=%s", job_name)
+                log.info("RJob removed: name=%s", job_name)
                 return True
             if time.monotonic() >= deadline:
                 raise TimeoutError(
@@ -444,7 +562,9 @@ class RJobClusterBackend(ClusterBackend):
         }
         key = tuple((name, kwargs[name]) for name in sorted(kwargs))
         if key not in self._clients:
-            client_kwargs = {name: value for name, value in kwargs.items() if value is not None}
+            client_kwargs = {
+                name: value for name, value in kwargs.items() if value is not None
+            }
             self._clients[key] = symbols["RJobClient"](**client_kwargs)
         return self._clients[key]
 
@@ -471,6 +591,8 @@ class RJobClusterBackend(ClusterBackend):
             "Template",
             "Container",
             "Resources",
+            "Affinity",
+            "AffinityQoS",
             "RestartPolicy",
             "PrivateMachine",
             "ImagePullPolicy",
@@ -482,11 +604,21 @@ class RJobClusterBackend(ClusterBackend):
                 symbols[name] = value
         missing = [
             name
-            for name in ("Job", "Metadata", "Spec", "Task", "Template", "Container", "Resources")
+            for name in (
+                "Job",
+                "Metadata",
+                "Spec",
+                "Task",
+                "Template",
+                "Container",
+                "Resources",
+            )
             if name not in symbols
         ]
         if missing:
-            raise RuntimeError(f"RJobClient package is missing required struct(s): {missing}")
+            raise RuntimeError(
+                f"RJobClient package is missing required struct(s): {missing}"
+            )
         return symbols
 
     @staticmethod
@@ -507,8 +639,12 @@ class RJobClusterBackend(ClusterBackend):
         return kwargs
 
     @staticmethod
-    def resolve_gateway_base_url(cfg: Dict[str, Any], request: SimulationStartRequest) -> str:
-        base_url = str(cfg.get("gateway_base_url") or request.gateway_base_url).rstrip("/")
+    def resolve_gateway_base_url(
+        cfg: Dict[str, Any], request: SimulationStartRequest
+    ) -> str:
+        base_url = str(cfg.get("gateway_base_url") or request.gateway_base_url).rstrip(
+            "/"
+        )
         try:
             host = urlsplit(base_url).hostname
         except Exception:
@@ -538,11 +674,12 @@ class RJobClusterBackend(ClusterBackend):
         return merge_dicts(self._rjob_cfg, env_cfg.get("rjob"))
 
     @staticmethod
-    def _validate_mounts(env_name: str, docker_cfg: Dict[str, Any], rjob_cfg: Dict[str, Any]) -> None:
+    def _validate_mounts(
+        env_name: str, docker_cfg: Dict[str, Any], rjob_cfg: Dict[str, Any]
+    ) -> None:
         docker_volumes = docker_cfg.get("volumes", docker_cfg.get("mounts", [])) or []
         docker_volumes = [
-            volume for volume in docker_volumes
-            if not _is_embeddable_file_mount(volume)
+            volume for volume in docker_volumes if not _is_embeddable_file_mount(volume)
         ]
         rjob_mounts = rjob_cfg.get("mount_config") or rjob_cfg.get("mount") or []
         if docker_volumes and not rjob_mounts:
@@ -566,10 +703,85 @@ class RJobClusterBackend(ClusterBackend):
         return _make(symbols["Resources"], **kwargs) if kwargs else None
 
     @staticmethod
+    def _build_affinity(symbols: Dict[str, Any], value: Any) -> Optional[Any]:
+        if not value:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("RJob affinity must be a mapping")
+
+        affinity_cls = symbols.get("Affinity")
+        if affinity_cls is None:
+            raise RuntimeError("RJob SDK does not provide the Affinity struct")
+
+        aliases = {
+            "positiveTags": "positive_tags",
+            "randomPositiveTags": "random_positive_tags",
+            "negativeTags": "negative_tags",
+            "taskAffinities": "task_affinities",
+            "taskAntiAffinities": "task_anti_affinities",
+            "gpuQos": "gpu_qos",
+            "localStorageQos": "local_storage_qos",
+        }
+        allowed = {
+            "positive_tags",
+            "random_positive_tags",
+            "negative_tags",
+            "task_affinities",
+            "task_anti_affinities",
+            "gpu_qos",
+            "local_storage_qos",
+        }
+        normalized = {
+            aliases.get(str(key), str(key)): item for key, item in value.items()
+        }
+        unknown = sorted(set(normalized) - allowed)
+        if unknown:
+            raise ValueError(
+                f"Unsupported RJob affinity field(s): {', '.join(unknown)}"
+            )
+
+        for key in (
+            "positive_tags",
+            "random_positive_tags",
+            "negative_tags",
+            "task_affinities",
+            "task_anti_affinities",
+        ):
+            if key not in normalized:
+                continue
+            items = normalized[key]
+            if isinstance(items, str):
+                items = [items]
+            if not isinstance(items, (list, tuple)) or not all(
+                isinstance(item, str) for item in items
+            ):
+                raise ValueError(
+                    f"RJob affinity.{key} must be a string or list of strings"
+                )
+            normalized[key] = [item.strip() for item in items if item.strip()]
+
+        random_tags = normalized.pop("random_positive_tags", [])
+        if random_tags:
+            normalized.setdefault("positive_tags", []).append(
+                random.choice(random_tags)
+            )
+
+        qos_cls = symbols.get("AffinityQoS")
+        for key in ("gpu_qos", "local_storage_qos"):
+            if key in normalized:
+                normalized[key] = RJobClusterBackend._coerce_enum(
+                    qos_cls, normalized[key]
+                )
+        return _make(affinity_cls, **normalized)
+
+    @staticmethod
     def _command_with_embedded_files(cfg: Dict[str, Any], run_command: str) -> str:
         files = [
-            item for item in (cfg.get("embedded_files") or [])
-            if isinstance(item, dict) and str(item.get("source") or "").strip() and str(item.get("target") or "").strip()
+            item
+            for item in (cfg.get("embedded_files") or [])
+            if isinstance(item, dict)
+            and str(item.get("source") or "").strip()
+            and str(item.get("target") or "").strip()
         ]
         if not files:
             return run_command
@@ -579,10 +791,19 @@ class RJobClusterBackend(ClusterBackend):
             source = Path(str(item.get("source") or "")).expanduser()
             target = str(item.get("target") or "").strip()
             if not source.is_file():
-                raise RuntimeError(f"RJob embedded file source does not exist: {source}")
-            writes.append((target, base64.b64encode(source.read_bytes()).decode("ascii")))
+                raise RuntimeError(
+                    f"RJob embedded file source does not exist: {source}"
+                )
+            writes.append(
+                (target, base64.b64encode(source.read_bytes()).decode("ascii"))
+            )
 
-        python_bin = str(cfg.get("embed_python_bin") or cfg.get("python_bin") or "python").strip() or "python"
+        python_bin = (
+            str(
+                cfg.get("embed_python_bin") or cfg.get("python_bin") or "python"
+            ).strip()
+            or "python"
+        )
         lines = [
             "set -eu",
             f"{python_bin} - <<'PY'",
@@ -662,7 +883,10 @@ def _build_legacy_rjob_name(
     agent = _safe_name(agent_name, max_len=8)
     job = _safe_name(job_id, max_len=10)
     session = _safe_name(session_id, max_len=10)
-    return f"{prefix}-{job}-{agent}-{session}".strip("-")[:_MAX_RJOB_NAME_LEN].strip("-") or "safactory-rjob"
+    return (
+        f"{prefix}-{job}-{agent}-{session}".strip("-")[:_MAX_RJOB_NAME_LEN].strip("-")
+        or "safactory-rjob"
+    )
 
 
 def merge_dicts(*values: Any) -> Dict[str, Any]:
@@ -684,7 +908,10 @@ def merge_env_dicts(*values: Any) -> Dict[str, str]:
 def _normalize_custom_resources(value: Any) -> List[str]:
     """Convert YAML-friendly custom resources to the RJob SDK list[str] form."""
     if isinstance(value, dict):
-        items = [f"{str(name).strip()}={str(quantity).strip()}" for name, quantity in value.items()]
+        items = [
+            f"{str(name).strip()}={str(quantity).strip()}"
+            for name, quantity in value.items()
+        ]
     elif isinstance(value, str):
         items = [value]
     elif isinstance(value, (list, tuple)):
@@ -727,7 +954,9 @@ def extract_logs_text(raw: Any) -> str:
     return "\n".join(chunk for chunk in chunks if chunk) or text
 
 
-def _merge_embedded_files(docker_cfg: Dict[str, Any], rjob_cfg: Dict[str, Any]) -> List[Dict[str, str]]:
+def _merge_embedded_files(
+    docker_cfg: Dict[str, Any], rjob_cfg: Dict[str, Any]
+) -> List[Dict[str, str]]:
     files: List[Dict[str, str]] = []
     for item in rjob_cfg.get("embedded_files") or []:
         normalized = _normalize_embedded_file(item)
@@ -743,8 +972,15 @@ def _merge_embedded_files(docker_cfg: Dict[str, Any], rjob_cfg: Dict[str, Any]) 
 def _normalize_embedded_file(value: Any) -> Dict[str, str] | None:
     if isinstance(value, str) or not isinstance(value, dict):
         return None
-    source = str(value.get("source") or value.get("hostPath") or value.get("host_path") or "").strip()
-    target = str(value.get("target") or value.get("containerPath") or value.get("container_path") or "").strip()
+    source = str(
+        value.get("source") or value.get("hostPath") or value.get("host_path") or ""
+    ).strip()
+    target = str(
+        value.get("target")
+        or value.get("containerPath")
+        or value.get("container_path")
+        or ""
+    ).strip()
     if not source or not target:
         return None
     source_path = Path(source).expanduser()
@@ -760,8 +996,15 @@ def _is_embeddable_file_mount(value: Any) -> bool:
 def _embedded_file_from_mount(value: Any) -> Dict[str, str] | None:
     if not isinstance(value, dict):
         return None
-    source = str(value.get("source") or value.get("hostPath") or value.get("host_path") or "").strip()
-    target = str(value.get("target") or value.get("containerPath") or value.get("container_path") or "").strip()
+    source = str(
+        value.get("source") or value.get("hostPath") or value.get("host_path") or ""
+    ).strip()
+    target = str(
+        value.get("target")
+        or value.get("containerPath")
+        or value.get("container_path")
+        or ""
+    ).strip()
     if not source or not target:
         return None
     source_path = Path(source).expanduser()
@@ -775,7 +1018,9 @@ def _make(cls: Any, **kwargs: Any) -> Any:
         sig = inspect.signature(cls)
     except (TypeError, ValueError):
         return cls(**kwargs)
-    accepts_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+    accepts_var_kw = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
     if accepts_var_kw:
         return cls(**kwargs)
     filtered = {key: value for key, value in kwargs.items() if key in sig.parameters}

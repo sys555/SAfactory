@@ -20,7 +20,9 @@ import os
 import subprocess
 import time
 import urllib.request
+import uuid
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -35,7 +37,7 @@ def autostart_enabled() -> bool:
 
 
 def build_gateway_config(*, aievobox_root: str) -> Dict[str, Any]:
-    """Build a gateway config dict routing to the in-process RL llm_proxy."""
+    """Build learner and optional frozen-opponent routes for RL rollouts."""
     db_url = os.environ.get("AIEVOBOX_DB_URL", f"sqlite:///{aievobox_root}/rl/rl.db")
     storage_type = os.environ.get("STORAGE_TYPE", "sqlite")
     port = int(os.environ.get("AIEVOBOX_GATEWAY_PORT", "8000"))
@@ -47,14 +49,46 @@ def build_gateway_config(*, aievobox_root: str) -> Dict[str, Any]:
         or os.environ.get("AIEVOBOX_POOL_SIZE")
         or 256
     )
-    # Per-session LLM step budget enforced by the gateway. -1 = unlimited
-    # (default: trust the agent / llm_proxy to bound rollout length). Set
-    # AIEVOBOX_GATEWAY_MAX_STEPS to a non-negative integer to hard-cap runaway
-    # rollouts; the gateway will inject a synthetic `max_steps_reached` stop
-    # once a session reaches that many LLM calls.
+    # Per-session step budget enforced by the gateway. TMax counts tool calls;
+    # other recipes keep the default model-request count.
     max_steps = int(os.environ.get("AIEVOBOX_GATEWAY_MAX_STEPS", "-1"))
     if max_steps < -1:
         raise ValueError("AIEVOBOX_GATEWAY_MAX_STEPS must be -1 or a non-negative integer")
+    routes = {
+        route: {
+            # llm_proxy exposes POST /v1/chat/completions; gateway appends
+            # /chat/completions and forwards the session id via header.
+            "base_url": f"http://{proxy_host}:{proxy_port}/v1",
+            "api_key": None,
+            "supports_stream": True,
+            "max_concurrency": max_concurrency,
+        }
+    }
+    opponent_route = str(os.environ.get("RL_OPPONENT_MODEL") or "").strip()
+    if opponent_route:
+        if opponent_route == route:
+            raise ValueError("RL_OPPONENT_MODEL must differ from RL_MODEL")
+        opponent_base_url = str(
+            os.environ.get("RL_OPPONENT_BASE_URL") or ""
+        ).strip().rstrip("/")
+        parsed = urlsplit(opponent_base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(
+                "RL_OPPONENT_BASE_URL must be an absolute http(s) URL when "
+                "RL_OPPONENT_MODEL is set"
+            )
+        opponent_concurrency = int(
+            os.environ.get("RL_OPPONENT_MAX_CONCURRENCY") or max_concurrency
+        )
+        if opponent_concurrency <= 0:
+            raise ValueError("RL_OPPONENT_MAX_CONCURRENCY must be positive")
+        routes[opponent_route] = {
+            "base_url": opponent_base_url,
+            "api_key": os.environ.get("RL_OPPONENT_API_KEY") or None,
+            "supports_stream": True,
+            "max_concurrency": opponent_concurrency,
+        }
+
     return {
         "listen_host": "0.0.0.0",
         "listen_port": port,
@@ -64,19 +98,12 @@ def build_gateway_config(*, aievobox_root: str) -> Dict[str, Any]:
         # Set AIEVOBOX_GATEWAY_MAX_STEPS>=0 to hard-cap rollout steps as a fallback
         # when the agent / llm_proxy fails to terminate on its own.
         "max_steps": max_steps,
+        "step_count_mode": os.environ.get("AIEVOBOX_GATEWAY_STEP_COUNT_MODE", "requests"),
+        "last_step_warning": os.environ.get("AIEVOBOX_GATEWAY_LAST_STEP_WARNING") or None,
         "storage_type": storage_type,
         # Must match launcher --db-path (= AIEVOBOX_DB_URL) or launcher /readyz fails.
         "storage_config": {"db_url": db_url},
-        "llm_routes": {
-            route: {
-                # llm_proxy exposes POST /v1/chat/completions; gateway appends
-                # /chat/completions and forwards the session id via header.
-                "base_url": f"http://{proxy_host}:{proxy_port}/v1",
-                "api_key": None,
-                "supports_stream": False,
-                "max_concurrency": max_concurrency,
-            }
-        },
+        "llm_routes": routes,
     }
 
 
@@ -90,7 +117,11 @@ def _wait_ready(url: str, timeout_s: float) -> bool:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=3) as resp:
+            probe_url = f"{url}?probe={uuid.uuid4().hex}"
+            request = urllib.request.Request(
+                probe_url, headers={"Cache-Control": "no-cache"}
+            )
+            with urllib.request.urlopen(request, timeout=3) as resp:
                 if 200 <= resp.status < 300:
                     return True
         except Exception:

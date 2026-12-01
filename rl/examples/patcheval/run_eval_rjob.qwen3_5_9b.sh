@@ -43,7 +43,7 @@ if [[ -d "${ENV_LIB_DIR}" ]]; then
 fi
 
 # SGLang endpoint (inference host running Qwen3.5-9B)
-SGLANG_HOST=${SGLANG_HOST:-100.104.113.76}
+SGLANG_HOST=${SGLANG_HOST:-100.97.252.58}
 SGLANG_PORT=${SGLANG_PORT:-30000}
 SGLANG_MODEL=${SGLANG_MODEL:-qwen3.5-9b}
 
@@ -277,7 +277,7 @@ for setting in "${SETTINGS[@]}"; do
     "${launcher_storage_args[@]}" \
     --pool-size "${PATCH_EVAL_POOL_SIZE}" \
     --max-workers "${PATCH_EVAL_POOL_SIZE}" \
-    --max-steps 1 \
+    --max-steps "${PATCH_EVAL_MAX_STEPS:-60}" \
     --enable-evaluation \
     --no-circuit-breaker \
     ${PATCHEVAL_RESUME:+--resume}

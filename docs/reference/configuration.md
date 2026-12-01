@@ -7,9 +7,7 @@ Safactory v2 uses several explicit configuration surfaces:
 3. Agent config YAML passed with `--agent-config`, or all configs under `--agent-root`.
 4. Agent start config YAML passed with `--agent-start-config`.
 5. Optional global RJob config passed with `--rjob-config`.
-6. Optional global Sandbox config passed with `--sandbox-config`.
-
-`--mode` accepts `docker`, `rjob`, or `sandbox`. See [Sandbox mode](sandbox-mode.md) for the third runtime.
+`--mode` accepts `docker` or `rjob`.
 
 For a local SQLite run, gateway and launcher must share the same DB URI.
 
@@ -45,12 +43,11 @@ For the first smoke test, use `env/geo3k/datasets/geo3k_sample.jsonl` in a local
 | Category | Flag | Default | Description |
 |----------|------|---------|-------------|
 | Job | `--job-id` | generated when empty | Identifier written to environment rows and trajectory rows. |
-| Runtime | `--mode` | `docker` | Runtime allocator: `docker`, `rjob`, or `sandbox`. |
+| Runtime | `--mode` | `docker` | Runtime allocator: `docker` or `rjob`. |
 | Config | `--agent-config` | `None` | Path to one agent task YAML. |
 | Config | `--agent-root` | `env` | Directory scanned for child YAML files when `--agent-config` is not set. Invalid YAMLs are skipped with warnings. |
 | Config | `--agent-start-config` | `None` | YAML that defines how each agent runtime starts in Docker and optionally RJob. |
 | Config | `--rjob-config` | `config.yaml` | Global RJob connection and auth config. |
-| Config | `--sandbox-config` | `config.yaml` | Global OpenSandbox/Brainbox connection and Environment config. |
 | Storage | `--storage-type` | `sqlite` | `sqlite` or `cloud`. |
 | Storage | `--db-path` | `sqlite://env_trajs.db` for SQLite | SQLite DB URI. Ignored by cloud storage. |
 | Gateway | `--gateway-base-url` | `http://127.0.0.1:8080/v1/sessions` | Gateway session root. Override this to match your gateway port. |
@@ -273,8 +270,28 @@ rjob:
     cpu: 1
     gpu: 0
     memory_in_mb: 1024
+  # Optional: pin every episode for this agent to one RJob node.
+  affinity:
+    positive_tags:
+      - "node/lg-cmc-h-cpu-0042.host.h.pjlab.org.cn"
   mount_config:
     - "gpfs+gpfs://gpfs1/path/data:/app/data"
+```
+
+RJob node pinning uses the scheduler tag `node/<node-name>`, not the node IP.
+Use `rlaunch --positive-tags=node/<node-name> --predict-only` to verify that
+the tag selects the expected node before launching episodes.
+
+To constrain episodes to a set of nodes without balancing them evenly, use
+SAfactory's `random_positive_tags`. One candidate is selected independently
+when each RJob is built:
+
+```yaml
+rjob:
+  affinity:
+    random_positive_tags:
+      - "node/worker-a.example.org"
+      - "node/worker-b.example.org"
 ```
 
 When `container.runner_entrypoint.source` points to a local file, RJob mode embeds that file automatically. Supported per-agent RJob keys include connection overrides, image pull policy, `resources`, `requests`, `env`, `labels`, `annotations`, `affinity`, `mount_config`, `mount`, `before_script`, `depends_on`, `embedded_files` for additional files, `replicas`, `poll_interval_s`, `termination_grace_period_seconds`, `local_storage_in_mb`, and cleanup flags.

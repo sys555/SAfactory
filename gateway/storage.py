@@ -217,11 +217,12 @@ class GatewayStorage:
         return None
 
     async def count_environment_rows(self, job_id: str) -> int:
-        """Return the number of unfinished, active environment rows for a job."""
+        """Return a positive count when unfinished environment rows are visible."""
         rows = await self.data_manager.list_environment_rows(
             job_id=job_id,
             finished=False,
             is_deleted=False,
+            limit=1,
         )
         return len(rows)
 

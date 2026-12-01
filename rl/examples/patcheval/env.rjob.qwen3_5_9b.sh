@@ -24,8 +24,8 @@
 #   3. The RL gateway (running on this training pod) must be reachable from the
 #      RJob pods. PATCHEVAL_GATEWAY_HOST defaults to this pod's IP; confirm it
 #      is routable from the cluster namespace (100.x pod IPs usually are).
-#   4. RJob pods run DinD (privileged) to load CVE images from the gpfs-mounted
-#      archive dir, so privileged=true is set in patcheval_start.rjob.yaml.
+#   4. Pi runs directly in each CVE image pulled by RJob from the registry.
+#      The optional archive is for launcher-side official re-evaluation.
 #
 # Usage:
 #   export PATCH_EVAL_GENERATED_DIR=<dir from generate_full_config.py>
@@ -41,12 +41,14 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." &>/dev/null && pwd)"
 # buffer_server.py / llm_proxy.py / slime_generator.py are inlined at the bottom.
 
 : "${PATCH_EVAL_GENERATED_DIR:?Set PATCH_EVAL_GENERATED_DIR to a generated PatchEval config directory}"
+python3 "${SCRIPT_DIR}/check_pi_config.py" "${PATCH_EVAL_GENERATED_DIR}" || { return 1 2>/dev/null || exit 1; }
 
 export AIEVOBOX_EXAMPLE_NAME="patcheval_qwen3_5_9b"
 export AIEVOBOX_ROOT="${AIEVOBOX_ROOT:-${REPO_ROOT}}"
 export AIEVOBOX_MODE="rjob"
 export AIEVOBOX_RJOB_CONFIG="${AIEVOBOX_RJOB_CONFIG:-${REPO_ROOT}/config.yaml}"
-export PATCH_EVAL_BASELINE="openhands"
+export PATCH_EVAL_BASELINE="pi"
+export SGLANG_TOOL_CALL_PARSER="${SGLANG_TOOL_CALL_PARSER:-qwen3_coder}"
 export PATCH_EVAL_AGENT_EXPERIMENT="exp1"
 export STORAGE_TYPE="${STORAGE_TYPE:-sqlite}"
 export AIEVOBOX_DB_URL="${PATCHEVAL_DB_URL:-sqlite:///${AIEVOBOX_ROOT}/rl/examples/patcheval/patcheval_qwen3_5_9b.db}"
@@ -162,7 +164,8 @@ export NUM_ROLLOUT="${NUM_ROLLOUT:-10}"
 export LOSS_MASK_TYPE="qwen3_5"
 export TRAIN_BACKEND="${TRAIN_BACKEND:-megatron}"
 export MEGATRON_TO_HF_MODE="${MEGATRON_TO_HF_MODE:-raw}"
-# 9B dense on 4 training GPUs: TP=2 / PP=1 / CP=1 gives DP=2 (4/2=2).
+# 9B dense PPO defaults to 4 actor GPUs and 4 critic GPUs. Each role uses
+# TP=2 / PP=1 / CP=1, giving DP=2 within that role.
 # vs 27B's TP=4 / PP=2 / CP=4. PP=1 means no DECODER_LAST_PIPELINE_NUM_LAYERS.
 export TP_SIZE="${PATCHEVAL_TP_SIZE:-2}" PP_SIZE="${PATCHEVAL_PP_SIZE:-1}" CP_SIZE="${PATCHEVAL_CP_SIZE:-1}" EP_SIZE=1 ETP_SIZE=1
 export RECOMPUTE_GRANULARITY="${RECOMPUTE_GRANULARITY:-full}"
@@ -179,9 +182,14 @@ export TRAJ_TRUNCATION_MAX_SEQ_LEN="${TRAJ_TRUNCATION_MAX_SEQ_LEN:-0}"
 # to chunk_gated_delta_rule, enabling thd (packing) mode without NotImplementedError.
 # See rl/patches/gdn_packed_seq.py for details.
 export PYTHONPATH="${REPO_ROOT}/rl/patches${PYTHONPATH:+:${PYTHONPATH}}"
+# Match the validated SWE PPO runtime: recompute old-policy log-probs, repair
+# the training image's missing NVML memory-affinity API, and fail closed if
+# actor, critic, and rollout placement groups mix whole-node roles.
+export SAFACTORY_RL_PATCHES="${SAFACTORY_RL_PATCHES:-force_log_probs_recompute,pynvml_compat,exclusive_gpu_topology}"
 export USE_DYNAMIC_BATCH_SIZE="${USE_DYNAMIC_BATCH_SIZE:-true}"
 export CALCULATE_PER_TOKEN_LOSS="${CALCULATE_PER_TOKEN_LOSS:-true}"
-export ADVANTAGE_ESTIMATOR="${ADVANTAGE_ESTIMATOR:-grpo}"
+export ADVANTAGE_ESTIMATOR="${ADVANTAGE_ESTIMATOR:-ppo}"
+source "${SCRIPT_DIR}/ppo_config.sh"
 # DAPO group filter: drop groups where all samples share the same reward
 # (zero advantage, no learning signal). For patcheval, base model rarely
 # solves CVEs, so most groups are all-0 and get filtered → buffer never fills
@@ -251,7 +259,9 @@ export KILL_PYTHON_BEFORE_RUN="${KILL_PYTHON_BEFORE_RUN:-false}"
 # --- Slime train / checkpoint args ---
 export SAVE_INTERVAL="${SAVE_INTERVAL:-20}"
 export MODEL_ARGS_EXTRA="${MODEL_ARGS_EXTRA:-}"
-export REF_LOAD_DIR="${REF_LOAD_DIR:-/mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/model/Qwen3.5-9B_megatron}"
+if [[ "${ADVANTAGE_ESTIMATOR}" != ppo ]]; then
+  export REF_LOAD_DIR="${REF_LOAD_DIR:-/mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/model/Qwen3.5-9B_megatron}"
+fi
 export CUSTOM_REWARD_POST_PROCESS_PATH="${CUSTOM_REWARD_POST_PROCESS_PATH:-}"
 export SGLANG_LOGGING_CONFIG_PATH="${SGLANG_LOGGING_CONFIG_PATH:-}"
 

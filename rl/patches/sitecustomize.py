@@ -1,30 +1,56 @@
-"""Auto-load GDN packed-seq monkey-patch at Python startup.
+"""Load only explicitly requested RL compatibility patches.
 
-Python imports `sitecustomize` automatically during interpreter startup
-from any directory on sys.path.  This file lives in rl/patches/ which
-is added to PYTHONPATH by env.rjob.sh, so the patch is applied before
-slime/train.py runs — no code change to slime or Megatron needed.
+Python imports ``sitecustomize`` automatically when this directory is on
+``PYTHONPATH``. Set ``SAFACTORY_RL_PATCHES`` to a comma-separated allowlist;
+an unset or empty value deliberately loads no patches.
 """
-# Import any pre-existing sitecustomize first (chained sitecustomize).
-try:
-    import _orig_sitecustomize  # noqa: F401
-except Exception:
-    pass
 
-try:
-    import gdn_packed_seq  # noqa: F401  — applies the monkey-patch
-except Exception as _e:
-    import sys
-    print(f"[sitecustomize] WARNING: gdn_packed_seq failed to load: {_e}", file=sys.stderr)
+from __future__ import annotations
 
-try:
-    import spread_placement  # noqa: F401  — SPREAD strategy for multi-node placement
-except Exception as _e:
-    import sys
-    print(f"[sitecustomize] WARNING: spread_placement failed to load: {_e}", file=sys.stderr)
+import importlib
+import os
+import sys
 
-# REMOVED patches (2026-09-08, non-colocate + raw + Megatron-ckpt config):
-# - traj_truncation: disabled via TRAJ_TRUNCATION_MAX_SEQ_LEN=0 (PP=2 显存充裕)
-# - raw_hf_checkpoint: now loading Megatron-format checkpoints, not HF
-# - flush_cache_fix: only needed in colocate mode; non-colocate has no flush issue
-# - attention_mask_fix: only needed in bridge mode; using raw mode now
+
+_AVAILABLE_PATCHES = {
+    "exclusive_gpu_topology",
+    "force_log_probs_recompute",
+    "fused_vocab_logprob",
+    "gdn_packed_seq",
+    "log_probs_fallback",
+    "pynvml_compat",
+    "spread_placement",
+}
+
+# A failed force-recompute patch would silently change the training algorithm,
+# so requesting it must make startup fail closed on an incompatible Slime.
+_REQUIRED_PATCHES = {
+    "exclusive_gpu_topology",
+    "force_log_probs_recompute",
+}
+
+
+def _requested_patches() -> list[str]:
+    return [
+        name.strip()
+        for name in os.environ.get("SAFACTORY_RL_PATCHES", "").split(",")
+        if name.strip()
+    ]
+
+
+for _patch_name in _requested_patches():
+    if _patch_name not in _AVAILABLE_PATCHES:
+        print(
+            f"[sitecustomize] WARNING: unknown RL patch {_patch_name!r}; skipping",
+            file=sys.stderr,
+        )
+        continue
+    try:
+        importlib.import_module(_patch_name)
+    except Exception as _error:
+        print(
+            f"[sitecustomize] WARNING: {_patch_name} failed to load: {_error}",
+            file=sys.stderr,
+        )
+        if _patch_name in _REQUIRED_PATCHES:
+            raise

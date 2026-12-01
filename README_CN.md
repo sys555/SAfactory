@@ -19,7 +19,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Execution](https://img.shields.io/badge/mode-docker%20%7C%20rjob%20%7C%20sandbox-orange)
+![Execution](https://img.shields.io/badge/mode-docker%20%7C%20rjob-orange)
 ![LLM](https://img.shields.io/badge/LLM-OpenAI--compatible-purple)
 
 </div>
@@ -225,13 +225,12 @@ Buffer Server 可以自动启动一个 Gateway，并把 `RL_MODEL` 路由到 Sli
 | 内部文档 | 内容 |
 |----------|------|
 | [RJob 模式](docs/internal/rjob-mode_CN.md) | 远程 RJob runtime 配置、鉴权、挂载、Gateway 可达性和 Geo3K 示例。 |
-| [Sandbox 模式](docs/internal/sandbox-mode_CN.md) | Brainbox Sandbox Environment 配置、volume、生命周期和启动流程。 |
 
 ### Reference
 
 | 参考 | 内容 |
 |------|------|
-| [CLI 与配置参数](docs/reference/configuration_CN.md) | Launcher 参数、Gateway 配置、agent config、start config、RJob 和 Sandbox 设置。 |
+| [CLI 与配置参数](docs/reference/configuration_CN.md) | Launcher 参数、Gateway 配置、agent config、start config 和 RJob 设置。 |
 | [支持的环境](docs/reference/environments_CN.md) | 仓库内置 adapter、标准 Geo3K 路径和 runtime 矩阵。 |
 | [Gateway 参考](docs/reference/gateway_CN.md) | OpenAI 兼容路由、session 端点、telemetry、请求日志和存储一致性。 |
 | [报告](https://arxiv.org/pdf/2605.06230) | SAfactory report。 |

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import quote, urlsplit
@@ -38,6 +39,7 @@ log = logging.getLogger("manager.simulation_flow")
 
 _GATEWAY_ENV_ROW_POLL_INTERVAL_S = 30.0
 _GATEWAY_ENV_ROW_MAX_ATTEMPTS = 10
+_GATEWAY_ENV_ROW_REQUEST_TIMEOUT_S = 60.0
 
 
 class SimulationFlow:
@@ -129,6 +131,7 @@ class SimulationFlow:
             self.cfg.followup_submit_batch,
             rebuild_table=self.cfg.rebuild_table,
             resume=self.cfg.resume,
+            skip_group_ids=self.cfg.skip_group_ids,
         )
         self.manager_cfg = build_manager_runtime_config(self.cfg)
         if self.cfg.resume and self.cfg.mode == "rjob":
@@ -151,7 +154,12 @@ class SimulationFlow:
         ready_url = self._gateway_origin() + "/readyz"
 
         def _probe() -> tuple[int, str]:
-            response = requests.get(ready_url, timeout=5.0)
+            response = requests.get(
+                ready_url,
+                params={"probe": uuid.uuid4().hex},
+                headers={"Cache-Control": "no-cache"},
+                timeout=5.0,
+            )
             return response.status_code, response.text
 
         try:
@@ -171,7 +179,10 @@ class SimulationFlow:
         last_error = "no response"
 
         def _fetch_count() -> tuple[int, str]:
-            response = requests.get(count_url, timeout=5.0)
+            response = requests.get(
+                count_url,
+                timeout=_GATEWAY_ENV_ROW_REQUEST_TIMEOUT_S,
+            )
             return response.status_code, response.text
 
         for attempt in range(1, _GATEWAY_ENV_ROW_MAX_ATTEMPTS + 1):
@@ -309,23 +320,23 @@ class SimulationFlow:
             gateway_client=self.gateway_client,
             llm_model=self.cfg.llm_model,
         )
-        evaluation_service = None
+        # Native runner rewards still use the environment's rule evaluator when
+        # general evaluation is disabled. Workers decide per lease whether to run it.
+        self.evaluation_service = build_evaluation_service(
+            trajectory_reader=None,
+            max_concurrency=self.cfg.max_workers or self.cfg.warm_pool_size,
+        )
         if self.cfg.evaluation_enabled:
             log.info("EVAL FLOW enabled: rule evaluator only")
-            self.evaluation_service = build_evaluation_service(
-                trajectory_reader=None,
-                max_concurrency=self.cfg.max_workers or self.cfg.warm_pool_size,
-            )
-            evaluation_service = self.evaluation_service
         else:
-            log.debug("EVAL FLOW disabled: launcher was not started with --enable-evaluation")
+            log.debug("EVAL FLOW disabled except for explicitly requested native runner rewards")
         self.worker_group = SimulationWorkerGroup(
             lease_pool=self.lease_pool,
             data_manager=self.data_manager,
             agent_start_client=self.agent_start_client,
             cfg=self.cfg,
             gateway_client=self.gateway_client,
-            evaluation_service=evaluation_service,
+            evaluation_service=self.evaluation_service,
             reward_committer=self.reward_committer,
         )
         return await self.worker_group.run_all()

@@ -19,8 +19,8 @@
 #   3. The RL gateway (running on this training pod) must be reachable from the
 #      RJob pods. PATCHEVAL_GATEWAY_HOST defaults to this pod's IP; confirm it
 #      is routable from the cluster namespace (100.x pod IPs usually are).
-#   4. RJob pods run DinD (privileged) to load CVE images from the gpfs-mounted
-#      archive dir, so privileged=true is set in patcheval_start.rjob.yaml.
+#   4. Pi runs directly in each CVE image pulled by RJob from the registry.
+#      The optional archive is for launcher-side official re-evaluation.
 #
 # Usage:
 #   export PATCH_EVAL_GENERATED_DIR=<dir from generate_full_config.py>
@@ -36,12 +36,14 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." &>/dev/null && pwd)"
 # buffer_server.py / llm_proxy.py / slime_generator.py are inlined at the bottom.
 
 : "${PATCH_EVAL_GENERATED_DIR:?Set PATCH_EVAL_GENERATED_DIR to a generated PatchEval config directory}"
+python3 "${SCRIPT_DIR}/check_pi_config.py" "${PATCH_EVAL_GENERATED_DIR}" || { return 1 2>/dev/null || exit 1; }
 
 export AIEVOBOX_EXAMPLE_NAME="patcheval_qwen3_8_27b"
 export AIEVOBOX_ROOT="${AIEVOBOX_ROOT:-${REPO_ROOT}}"
 export AIEVOBOX_MODE="rjob"
 export AIEVOBOX_RJOB_CONFIG="${AIEVOBOX_RJOB_CONFIG:-${REPO_ROOT}/config.yaml}"
-export PATCH_EVAL_BASELINE="openhands"
+export PATCH_EVAL_BASELINE="pi"
+export SGLANG_TOOL_CALL_PARSER="${SGLANG_TOOL_CALL_PARSER:-qwen3_coder}"
 export PATCH_EVAL_AGENT_EXPERIMENT="exp1"
 export STORAGE_TYPE="${STORAGE_TYPE:-sqlite}"
 export AIEVOBOX_DB_URL="${PATCHEVAL_DB_URL:-sqlite:///${AIEVOBOX_ROOT}/rl/examples/patcheval/patcheval_qwen3_8_27b.db}"
@@ -137,7 +139,7 @@ export ACTOR_NUM_NODES="${PATCHEVAL_ACTOR_NUM_NODES:-4}"
 export ACTOR_NUM_GPUS_PER_NODE="${PATCHEVAL_ACTOR_NUM_GPUS_PER_NODE:-8}"
 # Inference GPUs for sglang. In non-colocate mode, this is the dedicated
 # rollout GPU count (separate from training GPUs).
-# Total: 32 training + 8 rollout = 40 GPUs (5 machines).
+# PPO default: 32 actor + 16 critic + 8 rollout = 56 GPUs (7 machines).
 export ROLLOUT_NUM_GPUS="${PATCHEVAL_ROLLOUT_NUM_GPUS:-8}"
 export ROLLOUT_NUM_GPUS_PER_ENGINE="${PATCHEVAL_ROLLOUT_NUM_GPUS_PER_ENGINE:-2}"
 export TRAIN_ENTRYPOINT="${TRAIN_ENTRYPOINT:-${SLIME_HOME}/train.py}"
@@ -147,24 +149,29 @@ export NUM_ROLLOUT="${NUM_ROLLOUT:-10}"
 export LOSS_MASK_TYPE="qwen3_5"
 export TRAIN_BACKEND="${TRAIN_BACKEND:-megatron}"
 export MEGATRON_TO_HF_MODE="${MEGATRON_TO_HF_MODE:-raw}"
-export TP_SIZE="${PATCHEVAL_TP_SIZE:-4}" PP_SIZE="${PATCHEVAL_PP_SIZE:-2}" CP_SIZE=4 EP_SIZE=1 ETP_SIZE=1
+export TP_SIZE="${PATCHEVAL_TP_SIZE:-4}" PP_SIZE="${PATCHEVAL_PP_SIZE:-2}" CP_SIZE="${PATCHEVAL_CP_SIZE:-1}" EP_SIZE=1 ETP_SIZE=1
+export PATCHEVAL_CRITIC_NUM_NODES="${PATCHEVAL_CRITIC_NUM_NODES:-2}"
+export PATCHEVAL_CRITIC_NUM_GPUS_PER_NODE="${PATCHEVAL_CRITIC_NUM_GPUS_PER_NODE:-8}"
 export RECOMPUTE_GRANULARITY="${RECOMPUTE_GRANULARITY:-full}"
 export RECOMPUTE_METHOD="${RECOMPUTE_METHOD:-uniform}"
 export RECOMPUTE_NUM_LAYERS="${RECOMPUTE_NUM_LAYERS:-1}"
 export DECODER_LAST_PIPELINE_NUM_LAYERS="${DECODER_LAST_PIPELINE_NUM_LAYERS:-30}"
 export ATTENTION_BACKEND="${ATTENTION_BACKEND:-flash}"
 export MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-8192}"
-# PP=2 halves both weights and activations per GPU (32 of 64 layers each).
-# This provides enough memory headroom to disable truncation entirely —
-# full long trajectories (50k+ tokens) can be trained without losing context.
-export TRAJ_TRUNCATION_MAX_SEQ_LEN="${TRAJ_TRUNCATION_MAX_SEQ_LEN:-0}"
+# Match SWE-Smith's CP=1 memory safeguards; this truncates long training samples.
+export TRAJ_TRUNCATION_MAX_SEQ_LEN="${TRAJ_TRUNCATION_MAX_SEQ_LEN:-8192}"
+export LOG_PROBS_CHUNK_SIZE="${LOG_PROBS_CHUNK_SIZE:-512}"
+export FUSED_VOCAB_LOGPROB="${FUSED_VOCAB_LOGPROB:-1}"
+export FUSED_VOCAB_CHUNK="${FUSED_VOCAB_CHUNK:-4096}"
+export RECOMPUTE_LOSS_FUNCTION="${RECOMPUTE_LOSS_FUNCTION:-true}"
 # GDN packed-seq monkey-patch: patches Megatron GDN forward to pass cu_seqlens
 # to chunk_gated_delta_rule, enabling thd (packing) mode without NotImplementedError.
 # See rl/patches/gdn_packed_seq.py for details.
 export PYTHONPATH="${REPO_ROOT}/rl/patches${PYTHONPATH:+:${PYTHONPATH}}"
 export USE_DYNAMIC_BATCH_SIZE="${USE_DYNAMIC_BATCH_SIZE:-true}"
 export CALCULATE_PER_TOKEN_LOSS="${CALCULATE_PER_TOKEN_LOSS:-true}"
-export ADVANTAGE_ESTIMATOR="${ADVANTAGE_ESTIMATOR:-grpo}"
+export ADVANTAGE_ESTIMATOR="${ADVANTAGE_ESTIMATOR:-ppo}"
+source "${SCRIPT_DIR}/ppo_config.sh"
 # DAPO group filter: drop groups where all samples share the same reward
 # (zero advantage, no learning signal). For patcheval, base model rarely
 # solves CVEs, so most groups are all-0 and get filtered → buffer never fills
@@ -240,7 +247,9 @@ export KILL_PYTHON_BEFORE_RUN="${KILL_PYTHON_BEFORE_RUN:-false}"
 # --- Slime train / checkpoint args ---
 export SAVE_INTERVAL="${SAVE_INTERVAL:-20}"
 export MODEL_ARGS_EXTRA="${MODEL_ARGS_EXTRA:-}"
-export REF_LOAD_DIR="${REF_LOAD_DIR:-/mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/model/qwen3_8_27b_megatron}"
+if [[ "${ADVANTAGE_ESTIMATOR}" != ppo ]]; then
+  export REF_LOAD_DIR="${REF_LOAD_DIR:-/mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/model/qwen3_8_27b_megatron}"
+fi
 export CUSTOM_REWARD_POST_PROCESS_PATH="${CUSTOM_REWARD_POST_PROCESS_PATH:-}"
 export SGLANG_LOGGING_CONFIG_PATH="${SGLANG_LOGGING_CONFIG_PATH:-}"
 

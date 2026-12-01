@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -114,13 +115,27 @@ class NestedDocker:
     env: dict[str, str] = field(default_factory=dict)
 
     def start(self, spec: RunSpec) -> str:
+        storage_driver = os.environ.get(
+            "SAFACTORY_DOCKER_STORAGE_DRIVER", "fuse-overlayfs"
+        ).strip()
+        if storage_driver not in {"fuse-overlayfs", "vfs"}:
+            raise RuntimeError(
+                "SAFACTORY_DOCKER_STORAGE_DRIVER must be fuse-overlayfs or vfs"
+            )
         if os.geteuid() != 0:
             raise RuntimeError("nested Docker requires root")
-        if not Path("/dev/fuse").exists():
+        if storage_driver == "fuse-overlayfs" and not Path("/dev/fuse").exists():
             raise RuntimeError(
                 "nested Docker requires /dev/fuse; use privileged RJob with "
                 "brainpp.cn/fuse:1"
             )
+
+        max_concurrent_downloads = _positive_int_env(
+            "SAFACTORY_DOCKER_MAX_CONCURRENT_DOWNLOADS", 3
+        )
+        max_download_attempts = _positive_int_env(
+            "SAFACTORY_DOCKER_MAX_DOWNLOAD_ATTEMPTS", 5
+        )
 
         spec.dockerd_log_path.parent.mkdir(parents=True, exist_ok=True)
         spec.docker_socket.unlink(missing_ok=True)
@@ -135,7 +150,9 @@ class NestedDocker:
                     f"--pidfile={RUNTIME_DIR / 'dockerd.pid'}",
                     f"--exec-root={RUNTIME_DIR / 'exec'}",
                     "--data-root=/docker-data",
-                    "--storage-driver=fuse-overlayfs",
+                    f"--storage-driver={storage_driver}",
+                    f"--max-concurrent-downloads={max_concurrent_downloads}",
+                    f"--max-download-attempts={max_download_attempts}",
                 ],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -162,9 +179,9 @@ class NestedDocker:
             )
 
         driver = self._docker_output("info", "--format", "{{.Driver}}")
-        if driver != "fuse-overlayfs":
+        if driver != storage_driver:
             raise RuntimeError(
-                f"nested dockerd uses {driver!r}, expected 'fuse-overlayfs'"
+                f"nested dockerd uses {driver!r}, expected {storage_driver!r}"
             )
         return driver
 
@@ -270,9 +287,9 @@ class NestedDocker:
 
 
 def read_request() -> dict[str, Any]:
-    raw = os.environ.get(REQUEST_ENV, "").strip()
+    raw = os.environ.get(REQUEST_ENV, "").strip() or sys.stdin.read().strip()
     if not raw:
-        raise RuntimeError(f"{REQUEST_ENV} is required")
+        raise RuntimeError(f"{REQUEST_ENV} or request JSON on stdin is required")
     value = json.loads(raw)
     if not isinstance(value, dict):
         raise TypeError(f"{REQUEST_ENV} must contain a JSON object")
@@ -444,10 +461,13 @@ def model_connection_env(spec: RunSpec) -> dict[str, str]:
             "ANTHROPIC_API_KEY": "EMPTY",
         }
     if spec.agent in {"codex", "opencode"}:
-        return {
+        env = {
             "OPENAI_BASE_URL": spec.gateway_url,
             "OPENAI_API_KEY": "EMPTY",
         }
+        if spec.agent == "codex":
+            env["METABOT_TRACE_SESSION_ID"] = spec.session_id
+        return env
     if spec.agent == "openhands":
         return {
             "LLM_BASE_URL": spec.gateway_url,
@@ -797,6 +817,17 @@ def _required_text(value: Any, name: str) -> str:
     if not text:
         raise RuntimeError(f"SimulationStartRequest missing {name}")
     return text
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, str(default)).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a positive integer") from exc
+    if value <= 0:
+        raise RuntimeError(f"{name} must be a positive integer")
+    return value
 
 
 def _optional_text(value: Any) -> str | None:

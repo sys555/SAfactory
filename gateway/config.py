@@ -33,6 +33,8 @@ class GatewayConfig:
     listen_port: int = 8080
     base_session_path: str = "/v1/sessions"
     max_steps: int = -1
+    step_count_mode: str = "requests"
+    last_step_warning: str | None = None
     max_inflight_requests: int = 2048
     max_active_streams: int = 1024
     max_queue_size: int = 4096
@@ -83,6 +85,8 @@ class GatewayConfig:
             raise ValueError("base_session_path must start with '/'")
         if self.max_steps < -1:
             raise ValueError("max_steps must be -1 or a non-negative integer")
+        if self.step_count_mode not in {"requests", "tool_calls"}:
+            raise ValueError("step_count_mode must be requests or tool_calls")
         if self.storage_type not in {"sqlite", "cloud"}:
             raise ValueError("storage_type must be one of: sqlite, cloud")
         if self.telemetry_mode == "durable_async":
@@ -223,9 +227,17 @@ def _route_from_mapping(data: dict[str, Any]) -> LLMRouteConfig:
     )
     if not isinstance(anthropic_interleaved_thinking, bool):
         raise ValueError("anthropic_interleaved_thinking must be a boolean")
+    api_key = data.get("api_key")
+    if isinstance(api_key, str) and api_key.startswith("${") and api_key.endswith("}"):
+        variable = api_key[2:-1]
+        if not variable or not variable.replace("_", "a").isalnum():
+            raise ValueError(f"invalid API key environment reference: {api_key!r}")
+        api_key = os.environ.get(variable)
+        if not api_key:
+            raise ValueError(f"required API key environment variable is unset: {variable}")
     return LLMRouteConfig(
         base_url=str(data["base_url"]).rstrip("/"),
-        api_key=data.get("api_key"),
+        api_key=api_key,
         supports_stream=bool(data.get("supports_stream", True)),
         max_concurrency=None
         if data.get("max_concurrency") is None

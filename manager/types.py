@@ -88,6 +88,7 @@ class SimulationRunConfig:
     flush_interval: float = 5.0
     rl_group_size: int = 0
     rl_epoch: int = 1
+    skip_group_ids: Tuple[str, ...] = field(default_factory=tuple)
     evaluation_enabled: bool = False
     circuit_breaker_enabled: bool = True
     circuit_breaker_window: int = 50
