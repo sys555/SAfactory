@@ -1,5 +1,9 @@
 # PatchEval RL
 
+当前 `Pi + Sandbox + PPO` 训练请直接阅读
+[`README_SANDBOX_PPO.md`](README_SANDBOX_PPO.md)。该文档包含 PatchEval 专用
+secrets、公网 Gateway 和 27B/64-GPU 启动命令；本文件其余内容包含历史实验记录。
+
 一个 cyber env 的 RL 训练样例。
 
 > 当前目标是 **Sandbox + Pi + PPO**。下方 RJob 命令是历史记录，不适用于本次训练。

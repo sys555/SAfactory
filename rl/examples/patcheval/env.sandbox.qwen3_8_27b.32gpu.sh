@@ -9,6 +9,23 @@ source "${SCRIPT_DIR}/env.sandbox.qwen3_5_9b.32gpu.sh"
 
 export AIEVOBOX_EXAMPLE_NAME=patcheval_qwen3_8_27b_ppo_32gpu_sandbox
 export RL_MODEL=qwen3.8-27b
+export PATCHEVAL_PI_MODEL="${PATCHEVAL_PI_MODEL:-${RL_MODEL}}"
+
+# The checked-in PatchEval start config is shared with the 9B recipe and uses
+# its historical `model` alias.  Materialize a run-local copy for 27B so Pi's
+# OpenAI request names the route registered by the PPO gateway.
+_patcheval_generated_source="${PATCH_EVAL_GENERATED_DIR}"
+_patcheval_generated_run="${LOG_ROOT}/generated_pi_sandbox_qwen38_27b"
+if [[ "${_patcheval_generated_source}" != "${_patcheval_generated_run}" ]]; then
+  mkdir -p "${_patcheval_generated_run}"
+  cp -a "${_patcheval_generated_source}/." "${_patcheval_generated_run}/"
+  sed -i "s/PATCHEVAL_PI_MODEL: model$/PATCHEVAL_PI_MODEL: ${PATCHEVAL_PI_MODEL}/" \
+    "${_patcheval_generated_run}/patcheval_start.sandbox.yaml"
+fi
+export PATCH_EVAL_GENERATED_DIR="${_patcheval_generated_run}"
+export AIEVOBOX_AGENT_CONFIG="${PATCH_EVAL_GENERATED_DIR}/patcheval_config.sandbox.yaml"
+export AIEVOBOX_AGENT_START_CONFIG="${PATCH_EVAL_GENERATED_DIR}/patcheval_start.sandbox.yaml"
+
 export HF_CKPT_DIR="${QWEN3_8_27B_CKPT_DIR:-/mnt/shared-storage-gpfs2/adpc-share/leishanzhe/model/Qwen3.8-27B-qg8-hf}"
 export LOAD_DIR="${QWEN3_8_27B_LOAD_DIR:-/mnt/shared-storage-gpfs2/adpc-share/leishanzhe/model/Qwen3.8-27B-qg8-model-only}"
 export MODEL_SCRIPT="${QWEN3_8_27B_MODEL_SCRIPT:-${REPO_ROOT}/rl/scripts/qwen3.5-27B-qg8.sh}"

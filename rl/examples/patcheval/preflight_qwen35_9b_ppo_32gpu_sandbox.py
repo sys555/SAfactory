@@ -160,6 +160,12 @@ def check_recipe(
         if env.get(name) != expected:
             fail(f"{name} must be {expected}, got {env.get(name)!r}")
 
+    if profile.startswith("27b") and env.get("PATCHEVAL_PI_MODEL") != "qwen3.8-27b":
+        fail(
+            "27B PatchEval Pi requests must use Gateway route qwen3.8-27b, "
+            f"got {env.get('PATCHEVAL_PI_MODEL')!r}"
+        )
+
     if profile.startswith("27b-tp8"):
         hf_checkpoint = Path(env.get("HF_CKPT_DIR", ""))
         hf_manifest = hf_checkpoint / "qg8_conversion.json"
