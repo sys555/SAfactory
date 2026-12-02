@@ -29,6 +29,10 @@ from transformers import AutoProcessor, PreTrainedTokenizerBase, ProcessorMixin
 
 from slime.utils.async_utils import run
 from slime.utils.types import Sample
+try:
+    from slime.rollout.base_types import RolloutFnEvalOutput
+except ImportError:  # Slime v0.4 accepts the same payload as a legacy dict.
+    RolloutFnEvalOutput = None
 
 import llm_proxy as _llm_proxy_module
 from trajectory_mask_builder import TrajectoryMaskBuilder
@@ -37,6 +41,7 @@ from opd.teacher_log_probs import attach_teacher_log_probs
 
 from timing_log import emit as _timing_emit, now_s as _timing_now
 from rollout_ids import group_ids_from_metadata
+from swe_smith_eval import prepare_fixed_validation_config
 from rollout_lifecycle import (
     RolloutProducerWatchdog,
     colocate_enabled,
@@ -110,6 +115,18 @@ def _nonnegative_int_env(name: str, default: int) -> int:
     except ValueError:
         logger.warning("Invalid %s=%r; using %d", name, raw, default)
         return int(default)
+
+
+def _stop_rollout_strict(base_url: str, *, reason: str) -> dict:
+    """Stop a producer and reject a non-graceful or ambiguous drain."""
+    response = requests.post(
+        f"{base_url}/stop_rollout", timeout=_stop_rollout_http_timeout_s()
+    )
+    response.raise_for_status()
+    payload = response.json() if response.content else {}
+    if payload.get("graceful") is False:
+        raise RuntimeError(f"{reason}: rollout producer required force kill: {payload}")
+    return payload
 
 
 def _rollout_producer_health(api_base_url: str) -> tuple[bool, str | None]:
@@ -493,6 +510,266 @@ async def get_rollout_data(
         return data, meta_info
 
 
+def _eval_config(name: str, fallback: str = "") -> str:
+    """Resolve an evaluation-only setting without changing training settings."""
+    return str(
+        os.environ.get(name)
+        or (os.environ.get("CODING_PPO_VALIDATION_CONFIG") if name == "PPO_VALIDATION_CONFIG" else "")
+        or fallback
+        or ""
+    ).strip()
+
+
+async def _generate_validation_rollout(args, rollout_id: int) -> Any:
+    """Run a blocking, isolated SWE-Smith validation pass.
+
+    The training producer is drained first.  Validation uses a separate
+    producer database/job session and a separate buffer progress file, so its
+    rows and skip metadata can never enter the PPO buffer.  The next training
+    call starts the normal producer again.
+    """
+    global START_ROLLOUT
+
+    base_url = args.rollout_buffer_url
+    proxy_state = _llm_proxy_module.STATE
+    previous_sampling = (
+        proxy_state.temperature,
+        proxy_state.top_p,
+        proxy_state.max_response_length,
+    )
+    _stop_rollout_strict(base_url, reason="before validation")
+    # The next normal training call must create a fresh producer even if
+    # validation startup fails part-way through.
+    START_ROLLOUT = True
+
+    validation_config = _eval_config("PPO_VALIDATION_CONFIG")
+    if not validation_config:
+        raise RuntimeError(
+            "Synchronous evaluation requires PPO_VALIDATION_CONFIG or "
+            "CODING_PPO_VALIDATION_CONFIG"
+        )
+    eval_count = _nonnegative_int_env("SAFACTORY_EVAL_NUM_TASKS", 32)
+    if eval_count <= 0:
+        raise ValueError("SAFACTORY_EVAL_NUM_TASKS must be positive")
+    run_dir = os.environ.get("AIEVOBOX_RUN_DIR") or os.path.dirname(
+        os.environ.get("SAFACTORY_TIMING_LOG") or "/tmp"
+    )
+    eval_db_root = os.environ.get("AIEVOBOX_EVAL_DB_ROOT") or os.path.join(
+        run_dir, "eval-db"
+    )
+    os.makedirs(eval_db_root, exist_ok=True)
+    validation_config, validation_manifest = prepare_fixed_validation_config(
+        validation_config,
+        eval_db_root,
+        eval_count,
+        dataset_override=os.environ.get("SAFACTORY_EVAL_DATASET"),
+    )
+    validation_start = _eval_config("AIEVOBOX_EVAL_AGENT_START_CONFIG")
+    if not validation_start:
+        validation_start = str(os.environ.get("AIEVOBOX_AGENT_START_CONFIG") or "").strip()
+    eval_pool = _nonnegative_int_env("AIEVOBOX_EVAL_POOL_SIZE", eval_count)
+    invocation_id = f"rollout-{rollout_id}-{uuid.uuid4().hex}"
+    invocation_dir = os.path.join(eval_db_root, invocation_id)
+    os.makedirs(invocation_dir, exist_ok=False)
+    eval_db = os.path.join(invocation_dir, "validation.db")
+    payload = {
+        "evaluation": True,
+        "agent_config": validation_config,
+        "agent_start_config": validation_start or None,
+        "db_url": f"sqlite:///{eval_db}",
+        "job_session": f"validation-{invocation_id}",
+        "group_size": 1,
+        "batch_size": eval_count,
+        "pool_size": eval_pool,
+        "max_steps": int(os.environ.get("AIEVOBOX_EVAL_MAX_STEPS") or 1),
+        "num_process": str(eval_pool),
+        "num_epoch": "1",
+        "remote_engine_url": f"http://{args.sglang_router_ip}:{args.sglang_router_port}",
+        "remote_buffer_url": base_url,
+        "task_type": args.rollout_task_type,
+        "num_repeat_per_sample": 1,
+        "max_tokens": int(getattr(args, "eval_max_response_len", None) or args.rollout_max_response_len),
+        "sampling_params": {
+            "max_tokens": int(getattr(args, "eval_max_response_len", None) or args.rollout_max_response_len),
+            "temperature": (
+                args.eval_temperature
+                if getattr(args, "eval_temperature", None) is not None
+                else args.rollout_temperature
+            ),
+            "top_p": (
+                args.eval_top_p
+                if getattr(args, "eval_top_p", None) is not None
+                else args.rollout_top_p
+            ),
+        },
+        "tokenizer_path": args.hf_checkpoint,
+        "restart_training": False,
+    }
+    if validation_start:
+        payload["agent_start_config"] = validation_start
+
+    proxy_state.temperature = (
+        args.eval_temperature
+        if getattr(args, "eval_temperature", None) is not None
+        else args.rollout_temperature
+    )
+    proxy_state.top_p = (
+        args.eval_top_p
+        if getattr(args, "eval_top_p", None) is not None
+        else args.rollout_top_p
+    )
+    proxy_state.max_response_length = int(
+        getattr(args, "eval_max_response_len", None) or args.rollout_max_response_len
+    )
+    started = _timing_now()
+    records: list[dict[str, Any]] = []
+    try:
+        control_timeout_s = _positive_float_env(
+            "AIEVOBOX_ROLLOUT_CONTROL_TIMEOUT_S", 120.0
+        )
+        response = await asyncio.to_thread(
+            requests.post,
+            f"{base_url}/start_rollout",
+            json=payload,
+            timeout=control_timeout_s + 15.0,
+        )
+        response.raise_for_status()
+        hard_timeout = _positive_float_env("SAFACTORY_EVAL_TIMEOUT_S", 4200.0)
+        deadline = time.monotonic() + hard_timeout
+        while time.monotonic() < deadline:
+            batch, meta = await get_rollout_data(base_url)
+            if not batch:
+                await asyncio.sleep(3)
+                continue
+            records.extend(batch)
+            batch_id = meta.get("batch_id") if isinstance(meta, dict) else None
+            if batch_id:
+                response = await asyncio.to_thread(
+                    requests.post,
+                    f"{base_url}/ack_rollout_data",
+                    json={"batch_id": batch_id},
+                    timeout=30,
+                )
+                response.raise_for_status()
+            break
+        else:
+            raise TimeoutError(f"validation did not produce {eval_count} tasks within {hard_timeout:.0f}s")
+    finally:
+        try:
+            await asyncio.to_thread(
+                _stop_rollout_strict, base_url, reason="after validation"
+            )
+        finally:
+            (
+                proxy_state.temperature,
+                proxy_state.top_p,
+                proxy_state.max_response_length,
+            ) = previous_sampling
+            START_ROLLOUT = True
+
+    rewards = [float(row.get("reward", 0.0)) for row in records]
+    truncated = [bool((row.get("extra_info") or {}).get("truncated")) for row in records]
+    if len(records) != eval_count or len({row.get("instance_id") for row in records}) != eval_count:
+        raise RuntimeError(
+            f"validation returned an invalid fixed denominator: "
+            f"records={len(records)} unique_tasks={len({row.get('instance_id') for row in records})} "
+            f"expected={eval_count}"
+        )
+    with open(validation_manifest, encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    task_by_group = {task["group_id"]: task for task in manifest.get("tasks", [])}
+    for row in records:
+        extra = row.get("extra_info") or {}
+        task = task_by_group.get(str(row.get("instance_id")), {})
+        _timing_emit(
+            "validation_task",
+            rollout_id=rollout_id,
+            task_id=task.get("task_id"),
+            source_row_index=task.get("source_row_index"),
+            group_id=row.get("instance_id"),
+            reward=float(row.get("reward", 0.0)),
+            truncated=bool(extra.get("truncated")),
+            steps=extra.get("steps"),
+            completed_at=extra.get("timestamp"),
+        )
+    eval_samples = []
+    for index, (row, is_truncated) in enumerate(zip(records, truncated)):
+        tokens: list[int] = []
+        loss_mask: list[int] = []
+        response_length = 0
+        try:
+            training_info = _get_record_training_info(row)
+            tokens, loss_mask, response_length = build_loss_mask_from_response_mask(
+                training_info["tokens"], training_info["response_mask"]
+            )
+        except Exception:
+            logger.warning(
+                "Could not reconstruct validation token metrics for group=%s",
+                row.get("instance_id"),
+                exc_info=True,
+            )
+        eval_samples.append(
+            Sample(
+                index=str(row.get("instance_id") or index),
+                prompt=str(row.get("uid") or ""),
+                tokens=tokens,
+                loss_mask=loss_mask,
+                reward=float(row.get("reward", 0.0)),
+                response_length=response_length,
+                status=(
+                    Sample.Status.TRUNCATED
+                    if is_truncated
+                    else Sample.Status.COMPLETED
+                ),
+                metadata=dict(row.get("extra_info") or {}),
+            )
+        )
+    elapsed = _timing_now() - started
+    _timing_emit(
+        "validation_rollout",
+        rollout_id=rollout_id,
+        evaluation=True,
+        tasks=len(records),
+        requested_tasks=eval_count,
+        reward_mean=(sum(rewards) / len(rewards) if rewards else None),
+        truncated_ratio=(sum(truncated) / len(truncated) if truncated else None),
+        elapsed_s=round(elapsed, 3),
+        validation_config=validation_config,
+        validation_manifest=validation_manifest,
+    )
+    logger.info(
+        "validation rollout=%s tasks=%s/%s reward_mean=%s elapsed_s=%.3f",
+        rollout_id, len(records), eval_count,
+        (sum(rewards) / len(rewards) if rewards else None), elapsed,
+    )
+
+    # Upload validation metrics to WandB
+    try:
+        import wandb
+        if wandb.run is not None:
+            eval_metrics = {
+                "eval/reward_mean": sum(rewards) / len(rewards) if rewards else 0.0,
+                "eval/tasks_completed": len(records),
+                "eval/tasks_requested": eval_count,
+                "eval/truncated_ratio": sum(truncated) / len(truncated) if truncated else 0.0,
+                "eval/elapsed_s": elapsed,
+                "rollout/step": rollout_id,
+            }
+            wandb.log(eval_metrics)
+            logger.info("Validation metrics uploaded to WandB: %s", eval_metrics)
+    except Exception as e:
+        logger.warning("Failed to upload validation metrics to WandB: %s", e)
+
+    data = {
+        "swe_smith_validation": {
+            "rewards": rewards,
+            "truncated": truncated,
+            "samples": eval_samples,
+        }
+    }
+    return RolloutFnEvalOutput(data=data) if RolloutFnEvalOutput is not None else data
+
+
 def start_rollout(api_base_url: str, args, metadata):
     url = f"{api_base_url}/start_rollout"
     print(f"metadata: {metadata}")
@@ -527,7 +804,9 @@ def start_rollout(api_base_url: str, args, metadata):
     last_error: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            resp = requests.post(url, json=payload, timeout=10)
+            resp = requests.post(
+                url, json=payload, timeout=control_timeout_s + 15.0
+            )
             resp.raise_for_status()
             data = resp.json()
             print(f"[start_rollout] Success: {data}")
@@ -591,7 +870,10 @@ async def generate_rollout_async(
     args, rollout_id: int, data_buffer, evaluation: bool = False
 ) -> Dict[str, Any]:
     if evaluation:
-        raise NotImplementedError("Evaluation rollout is not implemented")
+        # Evaluation has its own producer/DB path and never touches the PPO
+        # DataBuffer.  Keep this branch explicit so training filters,
+        # acknowledgements and skip IDs cannot leak across the boundary.
+        return await _generate_validation_rollout(args, rollout_id)
 
     metrics = MetricsRecorder()
     collection_started = _timing_now()
@@ -1124,6 +1406,12 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
     # AIEvoBox environments that immediately connect to the HTTP server.
     _init_llm_proxy_server(args)
 
+    if evaluation:
+        # Slime calls eval() synchronously from the training loop.  Returning
+        # the native eval output here makes the pause/resume behavior explicit
+        # and avoids running the training-buffer assembly below.
+        return run(_generate_validation_rollout(args, rollout_id))
+
     if START_ROLLOUT:
         metadata = data_buffer.get_metadata()
         start_inform = start_rollout(args.rollout_buffer_url, args, metadata)
@@ -1165,28 +1453,6 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
     sample_groups = run(
         generate_rollout_async(args, rollout_id, data_buffer, evaluation)
     )
-    if evaluation:
-        rollout_end = _timing_now()
-        _prev_rollout_end = rollout_end
-        _step_ts = time.time()
-        _wu_interval = (
-            round(_step_ts - _prev_rollout_step_ts, 3)
-            if _prev_rollout_step_ts is not None
-            else None
-        )
-        _timing_emit(
-            "rollout_step",
-            rollout_id=rollout_id,
-            evaluation=True,
-            rollout_time_s=round(rollout_end - rollout_start, 3),
-            train_time_s=round(train_time_s, 3) if train_time_s is not None else None,
-            weight_update_interval_s=_wu_interval,
-            global_batch_size=int(os.environ.get("RL_GLOBAL_BATCH_SIZE") or 0),
-            rollout_batch_size=int(os.environ.get("SLIME_ROLLOUT_BATCH_SIZE") or 0),
-            num_groups=len(sample_groups) if sample_groups is not None else None,
-        )
-        _prev_rollout_step_ts = _step_ts
-        return sample_groups
     sample_groups = run(attach_teacher_log_probs(args, sample_groups))
     rollout_end = _timing_now()
     _step_ts = time.time()
