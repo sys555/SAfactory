@@ -20,12 +20,17 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--critic-save", required=True)
     parser.add_argument("--critic-lr", type=float, required=True)
     parser.add_argument("--critic-lr-warmup-iters", type=int, required=True)
+    parser.add_argument(
+        "--role-template", type=Path,
+        default=os.environ.get("PPO_MEGATRON_ROLE_TEMPLATE") or None,
+        help="Optional per-role YAML overrides; runtime load/save/lr take precedence.",
+    )
     parser.add_argument("--check", action="store_true")
     return parser.parse_args()
 
 
 def _config(args: argparse.Namespace) -> dict:
-    return {
+    config = {
         "megatron": [
             {
                 "name": "default",
@@ -48,6 +53,26 @@ def _config(args: argparse.Namespace) -> dict:
             },
         ]
     }
+    if template_path := getattr(args, "role_template", None):
+        template = yaml.safe_load(Path(template_path).read_text())
+        if not isinstance(template, dict) or not isinstance(template.get("megatron"), list):
+            raise ValueError("role template must contain a megatron list")
+        seen = set()
+        for entry in template["megatron"]:
+            if not isinstance(entry, dict):
+                raise ValueError("role template entries must be mappings")
+            role = entry.get("role")
+            if role not in {"actor", "critic"} or role in seen:
+                raise ValueError(f"invalid or duplicate role template entry: {role!r}")
+            seen.add(role)
+            overrides = entry.get("overrides", {})
+            if not isinstance(overrides, dict) or any(
+                not isinstance(key, str) or "-" in key for key in overrides
+            ):
+                raise ValueError("role overrides must use argparse attribute names (underscores)")
+            target = next(item for item in config["megatron"] if item["role"] == role)
+            target["overrides"] = {**overrides, **target["overrides"]}
+    return config
 
 
 def main() -> None:

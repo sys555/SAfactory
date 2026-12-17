@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import threading
 import time
 import urllib.request
 import uuid
@@ -29,6 +30,8 @@ import yaml
 logger = logging.getLogger("buffer_server")
 
 _gateway_process: Optional[subprocess.Popen] = None
+_gateway_db_url: Optional[str] = None
+_gateway_lock = threading.RLock()
 
 
 def autostart_enabled() -> bool:
@@ -36,9 +39,9 @@ def autostart_enabled() -> bool:
     return str(val).strip().lower() not in ("0", "false", "no")
 
 
-def build_gateway_config(*, aievobox_root: str) -> Dict[str, Any]:
+def build_gateway_config(*, aievobox_root: str, db_url: Optional[str] = None) -> Dict[str, Any]:
     """Build learner and optional frozen-opponent routes for RL rollouts."""
-    db_url = os.environ.get("AIEVOBOX_DB_URL", f"sqlite:///{aievobox_root}/rl/rl.db")
+    db_url = db_url or os.environ.get("AIEVOBOX_DB_URL", f"sqlite:///{aievobox_root}/rl/rl.db")
     storage_type = os.environ.get("STORAGE_TYPE", "sqlite")
     port = int(os.environ.get("AIEVOBOX_GATEWAY_PORT", "8000"))
     route = os.environ.get("RL_MODEL", "default")
@@ -130,9 +133,9 @@ def _wait_ready(url: str, timeout_s: float) -> bool:
     return False
 
 
-def ensure_started(*, aievobox_root: str, config_dir: str) -> Optional[subprocess.Popen]:
+def ensure_started(*, aievobox_root: str, config_dir: str, db_url: Optional[str] = None) -> Optional[subprocess.Popen]:
     """Start the gateway once (idempotent). Returns the process, or None if disabled."""
-    global _gateway_process
+    global _gateway_process, _gateway_db_url
     if not autostart_enabled():
         logger.info(
             "gateway autostart disabled (AIEVOBOX_GATEWAY_AUTOSTART=0); "
@@ -140,34 +143,49 @@ def ensure_started(*, aievobox_root: str, config_dir: str) -> Optional[subproces
             os.environ.get("AIEVOBOX_GATEWAY_BASE_URL", "<unset>"),
         )
         return None
-    if _gateway_process is not None and _gateway_process.poll() is None:
+    requested_db = db_url or os.environ.get("AIEVOBOX_DB_URL", f"sqlite:///{aievobox_root}/rl/rl.db")
+    with _gateway_lock:
+        if _gateway_process is not None and _gateway_process.poll() is None:
+            if _gateway_db_url == requested_db:
+                return _gateway_process
+            # The launcher validates that gateway and launcher use the same DB.
+            # Evaluation deliberately uses another DB, so switch only after the
+            # caller has drained the old producer.
+            logger.info("Switching gateway database %s -> %s", _gateway_db_url, requested_db)
+            stop()
+
+        cfg = build_gateway_config(aievobox_root=aievobox_root, db_url=requested_db)
+        os.makedirs(config_dir, exist_ok=True)
+        cfg_path = os.path.join(config_dir, "gateway.rl.generated.yaml")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+
+        cmd = ["python3", "-m", "gateway", "--config", cfg_path]
+        logger.info("Starting gateway: %s (config=%s)", " ".join(cmd), cfg_path)
+        _gateway_process = subprocess.Popen(cmd, cwd=aievobox_root)
+        _gateway_db_url = requested_db
+
+        ready_url = _readyz_url()
+        timeout_s = float(os.environ.get("AIEVOBOX_GATEWAY_READY_TIMEOUT_S", "60"))
+        if _wait_ready(ready_url, timeout_s=timeout_s):
+            logger.info("gateway ready at %s (pid=%s)", ready_url, _gateway_process.pid)
+        else:
+            logger.error(
+                "gateway did not become ready at %s within %.0fs; check logs/gateway.log",
+                ready_url,
+                timeout_s,
+            )
+            process = _gateway_process
+            stop()
+            raise RuntimeError(
+                f"gateway pid={getattr(process, 'pid', None)} did not become ready "
+                f"at {ready_url} within {timeout_s:.0f}s"
+            )
         return _gateway_process
-
-    cfg = build_gateway_config(aievobox_root=aievobox_root)
-    os.makedirs(config_dir, exist_ok=True)
-    cfg_path = os.path.join(config_dir, "gateway.rl.generated.yaml")
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
-
-    cmd = ["python3", "-m", "gateway", "--config", cfg_path]
-    logger.info("Starting gateway: %s (config=%s)", " ".join(cmd), cfg_path)
-    _gateway_process = subprocess.Popen(cmd, cwd=aievobox_root)
-
-    ready_url = _readyz_url()
-    timeout_s = float(os.environ.get("AIEVOBOX_GATEWAY_READY_TIMEOUT_S", "60"))
-    if _wait_ready(ready_url, timeout_s=timeout_s):
-        logger.info("gateway ready at %s (pid=%s)", ready_url, _gateway_process.pid)
-    else:
-        logger.error(
-            "gateway did not become ready at %s within %.0fs; check logs/gateway.log",
-            ready_url,
-            timeout_s,
-        )
-    return _gateway_process
 
 
 def stop() -> None:
-    global _gateway_process
+    global _gateway_process, _gateway_db_url
     if _gateway_process is not None and _gateway_process.poll() is None:
         logger.info("Stopping gateway (pid=%s)", _gateway_process.pid)
         _gateway_process.terminate()
@@ -176,3 +194,4 @@ def stop() -> None:
         except Exception:
             _gateway_process.kill()
     _gateway_process = None
+    _gateway_db_url = None

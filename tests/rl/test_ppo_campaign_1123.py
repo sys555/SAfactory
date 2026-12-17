@@ -8,7 +8,10 @@ import subprocess
 import pytest
 import yaml
 
-from rl.examples.ppo_campaign_1123.reward import scale_verifier_reward_for_ppo
+from rl.examples.ppo_campaign_1123.reward import (
+    preserve_swe_reward_for_ppo,
+    scale_verifier_reward_for_ppo,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,6 +36,19 @@ def test_reward_scaling():
 def test_reward_scaling_rejects_invalid_values(reward):
     with pytest.raises(ValueError):
         scale_verifier_reward_for_ppo(None, [Sample(reward)])
+
+
+def test_swe_reward_preserves_success_and_failure():
+    raw, rewards = preserve_swe_reward_for_ppo(None, [Sample(0), Sample(1)])
+    assert raw == rewards == [0.0, 1.0]
+    assert raw is not rewards
+    assert preserve_swe_reward_for_ppo(None, []) == ([], [])
+
+
+@pytest.mark.parametrize("reward", [-1, 1.1, 10, float("nan"), float("inf")])
+def test_swe_reward_rejects_invalid_values(reward):
+    with pytest.raises(ValueError, match="SWE PPO expects"):
+        preserve_swe_reward_for_ppo(None, [Sample(reward)])
 
 
 def test_schedule_gpu_contracts():
@@ -76,7 +92,7 @@ def test_cyber_dataset_is_balanced_and_uses_frozen_route():
     } == {(1, 1200)}
 
 
-def test_cyber_9b_ppo_uses_sixteen_sandboxes_and_batch_eight():
+def test_cyber_9b_ppo_uses_twenty_four_sandboxes_and_batch_eight():
     env = os.environ.copy()
     env.update(
         PPO_RUN_ID="pytest-cyber9-ppo",
@@ -91,21 +107,22 @@ def test_cyber_9b_ppo_uses_sixteen_sandboxes_and_batch_eight():
         '"$RL_ROLLOUT_GROUP_BATCH_SIZE" "$RL_GLOBAL_BATCH_SIZE" '
         '"$ROLLOUT_NUM_GPUS" "$ACTOR_NUM_GPUS_PER_NODE" '
         '"$CRITIC_NUM_GPUS_PER_NODE" "$PPO_SCHEDULE_EXTERNAL_GPUS" '
-        '"$PPO_SCHEDULE_TOTAL_GPUS" "$SAVE_INTERVAL" "$OUTPUT_ROOT"'
+        '"$PPO_SCHEDULE_TOTAL_GPUS" "$SAVE_INTERVAL" "$OUTPUT_ROOT" '
+        '"$RL_OFF_BY_N"'
     )
     result = subprocess.run(
         ["bash", "-c", command], cwd=ROOT, env=env, check=True,
         capture_output=True, text=True,
     )
     assert result.stdout == (
-        "ppo|sandbox|16|16|16|1|8|8|8|8|8|8|32|60|"
-        "/mnt/shared-storage-gpfs2/adpc-share/leishanzhe/model/cyber-arena-ppo|"
+        "ppo|sandbox|24|24|24|1|8|8|8|8|8|8|32|60|"
+        "/mnt/shared-storage-user/evobox-share/leishanzhe/model|3|"
     )
 
     sandbox = yaml.safe_load(
         (RECIPE / "config.cyber_9b_ppo.sandbox.yaml").read_text()
     )["sandbox"]
-    assert sandbox["startup_concurrency"] == 16
+    assert sandbox["startup_concurrency"] == 8
 
     start = yaml.safe_load(
         (RECIPE / "cyber_arena_ppo_start.sandbox.yaml").read_text()
@@ -125,6 +142,10 @@ def test_all_envs_select_classic_ppo_and_separate_critic_checkpoints():
     assert "export LLM_TOP_P=1.0" in common
     assert "export SLIME_ROLLOUT_TOP_P=1.0" in common
     assert "export WANDB_RANDOM_SUFFIX=false" in common
+    assert "ROLLOUT_TASK_TYPE=cyber_arena" not in common
+
+    cyber9 = (RECIPE / "env.cyber_9b_32gpu.sh").read_text()
+    assert "export ROLLOUT_TASK_TYPE=cyber_arena" in cyber9
 
     for name in (
         "env.coding_agent_9b_24gpu.sh",
@@ -147,7 +168,7 @@ def test_27b_recipe_has_only_27b_checkpoint_defaults():
 
 def test_rjob_stage_node_counts_match_learner_gpu_budgets():
     content = (RECIPE / "submit_rjob.sh").read_text()
-    assert "coding9)\n    learner_nodes=3" in content
+    assert "coding9)\n    learner_nodes=4" in content
     assert "coding27)\n    learner_nodes=6" in content
     assert "cyber9)\n    learner_nodes=3" in content
     assert "cyber27)\n    learner_nodes=9" in content
@@ -177,6 +198,14 @@ def test_coding9_rjob_uses_safactory_sandbox_runtime():
     assert 'sandbox_cache_load_only="${SAFACTORY_RUNTIME_IMAGE_CACHE_LOAD_ONLY:-false}"' in submit
     assert "ensure_rank0_adapter_service.py" in submit
     assert "prepare_safactory_v2_training.sh" in entrypoint
+    assert 'PPO_RAY_CPUS_PER_NODE="${PPO_RAY_CPUS_PER_NODE:-16}"' in entrypoint
+    assert '--num-gpus=8 --num-cpus="${PPO_RAY_CPUS_PER_NODE}"' in entrypoint
+    assert 'HEAD_READY_FILE="${STATUS_ROOT}/${PPO_RAY_LAUNCH_ID}.ray-head-ready"' in entrypoint
+    assert 'mv -f "${head_ready_tmp}" "${HEAD_READY_FILE}"' in entrypoint
+    assert 'Ray head readiness marker was not published' in entrypoint
+    assert "Checking Ray Job Agent" in entrypoint
+    assert 'ray job submit --address="http://${HEAD_IP}:8265"' in entrypoint
+    assert "PPO_RAY_CPUS_PER_NODE PPO_RAY_LAUNCH_ID PPO_RAY_JOB_AGENT_MAX_ATTEMPTS" in submit
     assert "rank0-service-reconciler.log" in entrypoint
     assert 'export AIEVOBOX_MODE="sandbox"' in sandbox_env
     assert 'AIEVOBOX_POOL_SIZE="${CODING_AGENT_SANDBOX_POOL_SIZE:-${CODING_PPO_9B_CANDIDATE_POOL_SIZE:-48}}"' in sandbox_env
@@ -212,7 +241,7 @@ def test_coding27_rjob_uses_dedicated_safactory_sandbox_route():
         "expected_rollout",
     ),
     [
-        ("env.coding_agent_9b_24gpu.sh", "32", "2", "1", "8"),
+        ("env.coding_agent_9b_24gpu.sh", "32", "1", "1", "16"),
         ("env.coding_agent_27b_96gpu.sh", "64", "4", "2", "16"),
         ("env.cyber_9b_32gpu.sh", "32", "1", "1", "8"),
         ("env.cyber_27b_80gpu.sh", "80", "4", "1", "32"),
@@ -281,7 +310,7 @@ def test_coding_9b_smoke_uses_converted_9b_checkpoint_and_real_actor_updates():
 @pytest.mark.parametrize(
     ("name", "physical_train", "physical_rollout", "node_count"),
     [
-        ("env.coding_agent_9b_24gpu.sh", "24", "8", "4"),
+        ("env.coding_agent_9b_24gpu.sh", "16", "16", "4"),
         ("env.coding_agent_27b_96gpu.sh", "48", "16", "8"),
     ],
 )
@@ -313,7 +342,8 @@ def test_coding_recipes_cover_every_gpu_node_with_exclusive_roles(
 @pytest.mark.parametrize(
     ("name", "override", "rollout_gpus", "train_gpus", "engine_gpus", "nodes"),
     [
-        ("env.coding_agent_9b_24gpu.sh", "CODING_PPO_9B_ROLLOUT_NUM_GPUS", 8, 24, 1, 4),
+        ("env.coding_agent_9b_24gpu.sh", "CODING_PPO_9B_ROLLOUT_NUM_GPUS", 8, 16, 1, 3),
+        ("env.coding_agent_9b_24gpu.sh", "CODING_PPO_9B_ROLLOUT_NUM_GPUS", 16, 16, 1, 4),
         ("env.coding_agent_27b_96gpu.sh", "CODING_PPO_ROLLOUT_NUM_GPUS", 32, 48, 2, 10),
     ],
 )
@@ -394,20 +424,24 @@ def test_coding_9b_rollout_matches_one_train_batch_and_allows_three_stale_versio
     assert result.stdout == "1|32|32|32|1|3"
 
 
-def test_coding_9b_sandbox_uses_distinct_batch_scoped_candidates():
+def test_coding_9b_sandbox_uses_distinct_candidates():
     content = (RECIPE / "env.coding_agent_9b_24gpu.sandbox.sh").read_text()
     assert 'CODING_PPO_9B_CANDIDATE_POOL_SIZE:-48' in content
     assert 'CODING_AGENT_SANDBOX_OVERSAMPLE:-0' in content
-    assert 'CODING_AGENT_ROLLOUT_STOP_AFTER_BATCH:-true' in content
+    assert 'CODING_AGENT_ROLLOUT_STOP_AFTER_BATCH' not in content
     assert 'CODING_AGENT_ROLLOUT_POLL_TIMEOUT_S:-8' in content
     assert 'CODING_AGENT_ROLLOUT_FETCH_INTERVAL_S:-1' in content
 
     launcher = (ROOT / "rl" / "run_slime_generator.sh").read_text()
     assert r'\"SAFACTORY_TIMING_LOG\": \"${SAFACTORY_TIMING_LOG}\"' in launcher
     assert r'\"AIEVOBOX_POOL_SIZE\": \"${AIEVOBOX_POOL_SIZE:-0}\"' in launcher
-    assert r'\"AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH\":' in launcher
+    assert 'AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH' not in launcher
     assert r'\"AIEVOBOX_ROLLOUT_POLL_TIMEOUT_S\":' in launcher
     assert r'\"AIEVOBOX_ROLLOUT_FETCH_INTERVAL_S\":' in launcher
+
+    generator = (ROOT / "rl" / "slime_generator.py").read_text()
+    assert 'os.environ.get("ROLLOUT_NUM_PROCESS")' in generator
+    assert '"num_process": configured_num_process' in generator
 
 
 def test_coding_27b_rollout_matches_one_train_batch():
@@ -455,17 +489,26 @@ def test_opponent_server_loads_pynvml_compatibility_patch():
 def test_combined_cyber9_rjob_gang_contains_learner_and_opponent():
     submit = (RECIPE / "submit_cyber9_combined_rjob.sh").read_text()
     entrypoint = (RECIPE / "rjob_cyber9_combined_entrypoint.sh").read_text()
+    nvml_prepare = (RECIPE / "prepare_nvml_runtime.sh").read_text()
     assert "--replicas=4" in submit
     assert '--charged-group="${PPO_CHARGED_GROUP:-safeshared_sp_gpu}"' in submit
     assert "LEARNER_NODES=3" in entrypoint
     assert "OPPONENT_RANK=3" in entrypoint
     assert "RL_OPPONENT_BASE_URL" in entrypoint
     assert "printf 'start\\n'" in entrypoint
-    assert '"CYBER_PPO_SANDBOX_CONCURRENCY=16"' in submit
+    assert '"CYBER_PPO_SANDBOX_CONCURRENCY=24"' in submit
+    assert '"CYBER_PPO_OFF_BY_N=3"' in submit
     assert '"PPO_SANDBOX_MODE=true"' in submit
     assert "preflight_cyber9_ppo.py" in submit
     assert "CYBER_ARENA_SANDBOX_GATEWAY_BASE_URL" in submit
     assert 'CYBER_ARENA_SKIP_PRECREATE_SERVICE:-false' in submit
+    assert "prepare_nvml_runtime.sh" in entrypoint
+    assert entrypoint.index("prepare_nvml_runtime.sh") < entrypoint.index(
+        'if [[ "${NODE_RANK}" -eq "${OPPONENT_RANK}" ]]'
+    )
+    assert 'NVML_VERSION="${SLIME_AGENT_NVML_VERSION:-13.595.45}"' in nvml_prepare
+    assert '"nvidia-ml-py==${NVML_VERSION}"' in nvml_prepare
+    assert 'hasattr(pynvml, "nvmlDeviceGetMemoryAffinity")' in nvml_prepare
 
     generic_submit = (RECIPE / "submit_rjob.sh").read_text()
     assert 'if [[ "${STAGE}" == cyber9 ]]' in generic_submit

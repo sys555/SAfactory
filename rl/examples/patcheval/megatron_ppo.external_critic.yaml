@@ -1,0 +1,15 @@
+# Source: /mnt/shared-storage-gpfs2/adpc/liuyicong/weight_slime_qwen27b
+# This workspace mounts that volume at /mnt/shared-storage-gpfs2/adpc-share.
+# First run prepare_qwen38_27b_external_critic.sh to translate parameter names.
+# Keep QG=4: no TP=8 / QG=8 model-structure conversion is needed for TP=4/PP=2.
+megatron:
+  - name: default
+    role: critic
+    overrides:
+      load: /mnt/shared-storage-gpfs2/adpc-share/leishanzhe/model/Qwen3.8-27B-liuyicong-critic-qg4-native-v2
+      padded_vocab_size: 248832
+      # Initialize a NEW PPO experiment from critic weights, not its old
+      # optimizer, RNG, scheduler, or training iteration.
+      finetune: true
+      no_load_optim: true
+      no_load_rng: true

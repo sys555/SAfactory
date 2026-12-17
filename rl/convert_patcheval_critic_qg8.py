@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Convert a PatchEval Qwen3.8-27B actor or critic to model-only qgroups=8 DCP.
+"""Convert a PatchEval Qwen3.8-27B actor or critic to model-only DCP.
 
 The source checkpoint was saved by an older Qwen3.5 model implementation.  In
 addition to optimizer state, it contains split linear-attention projections.
 This converter loads only model tensors, writes them with the current Slime
-names, and duplicates full-attention K/V heads so the result can load at TP=8.
+names. The default duplicates full-attention K/V heads for TP=8; use
+--source-query-groups 4 --target-query-groups 4 to preserve the original
+attention structure for TP=4/PP=2.
 
 Run this inside the Slime training image, which provides PyTorch.
 """
@@ -14,16 +16,16 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import torch
 from torch.distributed.checkpoint import (
     FileSystemReader,
-    FileSystemWriter,
     TensorStorageMetadata,
     load_state_dict,
-    save_state_dict,
 )
 
 
@@ -49,7 +51,159 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--head-dim", type=int, default=256)
     parser.add_argument("--expected-layers", type=int, default=64)
     parser.add_argument("--model-role", choices=["actor", "critic"], default="critic")
+    parser.add_argument("--reference", type=Path, required=True,
+                        help="Compatible BF16 Megatron actor checkpoint, used for the target schema and TE state")
+    parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--reuse-verified", action="store_true",
+                        help="Reuse a matching completed native conversion after a full Megatron readback")
     return parser.parse_args()
+
+
+@contextmanager
+def checkpoint_process_group():
+    """Megatron's native serializer requires a process group, even on CPU."""
+    if torch.distributed.is_initialized():
+        if torch.distributed.get_world_size() != 1:
+            raise RuntimeError("conversion must run in a single process")
+        yield
+        return
+    with tempfile.TemporaryDirectory(prefix="patcheval-critic-dcp-") as directory:
+        torch.distributed.init_process_group(
+            "gloo", init_method=f"file://{directory}/rendezvous", rank=0, world_size=1,
+        )
+        try:
+            yield
+        finally:
+            torch.distributed.destroy_process_group()
+
+
+def empty_bf16_te_state(value):
+    # TE versions encode empty BF16 state either as None or an empty byte
+    # tensor. Preserve that representation, never transplant FP8 scales.
+    return value is None or (
+        isinstance(value, torch.Tensor) and value.dtype == torch.uint8 and value.numel() == 0
+    )
+
+
+def reference_schema(reference_dir: Path):
+    """Use the known-compatible model's exact storage keys and TE objects."""
+    from megatron.core.dist_checkpointing.mapping import ShardedObject
+    from megatron.core.dist_checkpointing.strategies.torch import TorchDistLoadShardedStrategy
+
+    metadata = FileSystemReader(str(reference_dir)).read_metadata()
+    model_prefixes = ("embedding.", "decoder.", "output_layer.")
+    tensors = {key: item for key, item in metadata.state_dict_metadata.items()
+               if key.startswith(model_prefixes) and isinstance(item, TensorStorageMetadata)}
+    objects = {}
+    for key, item in metadata.state_dict_metadata.items():
+        # A reference may include RNG and optimizer state. Only model entries
+        # define the target schema; training state is intentionally discarded.
+        if not key.startswith(model_prefixes):
+            continue
+        if isinstance(item, TensorStorageMetadata):
+            continue
+        if "_extra_state/shard_" not in key:
+            raise RuntimeError(f"unexpected non-tensor model entry in BF16 reference: {key}")
+        objects[key] = ShardedObject.empty_from_unique_key(key)
+    if not objects:
+        raise RuntimeError("reference has no Transformer Engine extra-state schema")
+    loaded = TorchDistLoadShardedStrategy().load(objects, reference_dir)
+    # This converter is for BF16 models. Never substitute a reference model's
+    # learned FP8 scales or fabricate serialized Transformer Engine state.
+    for key, value in loaded.items():
+        if not empty_bf16_te_state(value):
+            raise RuntimeError(f"reference TE state is not empty BF16 state: {key}")
+        objects[key].data = value
+    return tensors, objects
+
+
+def native_model_state(output, reference_tensors, reference_objects, *, query_group_ratio=1):
+    from megatron.core.dist_checkpointing.mapping import ShardedTensor
+
+    missing = set(reference_tensors) - set(output)
+    # The actor LM head has no bias; Slime's scalar critic head does. Preserve
+    # the trained bias rather than dropping it to match the actor schema.
+    critic_bias = {"output_layer.bias"} if output["output_layer.weight"].shape[0] == 1 else set()
+    unexpected = set(output) - set(reference_tensors) - critic_bias
+    if missing or unexpected:
+        raise RuntimeError(f"converted model schema mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
+    for key, tensor in output.items():
+        if key == "output_layer.bias" and key in critic_bias:
+            if tuple(tensor.shape) != (1,):
+                raise RuntimeError(f"unexpected critic bias shape: {tuple(tensor.shape)}")
+            continue
+        # Critic vocabulary padding and scalar value head differ from the actor.
+        if key not in {"embedding.word_embeddings.weight", "output_layer.weight"}:
+            expected_shape = tuple(reference_tensors[key].size)
+            if key.endswith(".self_attention.linear_qkv.weight") and query_group_ratio != 1:
+                # Q and output-gate rows stay fixed; only K/V groups expand.
+                # The conversion function validates the precise fused layout.
+                expected_shape = (tensor.shape[0], *expected_shape[1:])
+            if tuple(tensor.shape) != expected_shape:
+                raise RuntimeError(f"reference shape mismatch for {key}: {tuple(tensor.shape)}")
+    model = {key: ShardedTensor.from_rank_offsets(key, tensor)
+             for key, tensor in output.items()}
+    model.update(reference_objects)
+    return {"model": model, "checkpoint_version": 3.0, "iteration": 0,
+            "num_floating_point_operations_so_far": 0}
+
+
+def save_native_checkpoint(state, iteration_dir: Path):
+    """Use Megatron's planner synchronously; its async writer requires CUDA."""
+    from megatron.core import dist_checkpointing
+    from megatron.core.dist_checkpointing.strategies.base import SaveShardedStrategy
+    from megatron.core.dist_checkpointing.strategies.torch import (
+        MCoreSavePlanner, _replace_state_dict_keys_with_sharded_keys, mcore_to_pyt_state_dict,
+    )
+    from torch.distributed.checkpoint import FileSystemWriter, save_state_dict
+
+    class SynchronousMegatronSave(SaveShardedStrategy):
+        def can_handle_sharded_objects(self):
+            return True
+
+        def save(self, sharded_state_dict, checkpoint_dir):
+            sharded, _, _ = _replace_state_dict_keys_with_sharded_keys(sharded_state_dict)
+            save_state_dict(
+                mcore_to_pyt_state_dict(sharded, False),
+                FileSystemWriter(str(checkpoint_dir)),
+                planner=MCoreSavePlanner(flatten_state_dict=False, dedup_replicated_tensors=False),
+            )
+
+    dist_checkpointing.save(state, str(iteration_dir),
+                            sharded_strategy=SynchronousMegatronSave("torch_dist", 1))
+
+
+def verify_native_checkpoint(iteration_dir: Path, expected=None):
+    """Exercise the real Megatron loader, including every TE ShardedObject."""
+    from megatron.core import dist_checkpointing
+    from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
+
+    metadata = dist_checkpointing.load_tensors_metadata(str(iteration_dir))
+    objects = dist_checkpointing.serialization.load_sharded_metadata(str(iteration_dir))
+    state = {}
+    for key, value in objects.items():
+        if isinstance(value, ShardedObject):
+            if "_extra_state" not in key:
+                raise RuntimeError(f"unexpected checkpoint object: {key}")
+            state[key] = value
+        elif isinstance(value, ShardedTensor):
+            if key.startswith("model."):
+                raise RuntimeError(f"invalid model-prefixed storage key: {key}")
+            state[key] = ShardedTensor.from_rank_offsets(
+                key, torch.empty(value.global_shape, dtype=value.dtype, device="cpu"),
+            )
+    loaded = dist_checkpointing.load({"model": state}, str(iteration_dir), strict="raise_all")
+    model = loaded["model"]
+    if expected is not None:
+        for key, tensor in expected.items():
+            if not torch.equal(model[key], tensor):
+                raise RuntimeError(f"Megatron round-trip changed tensor: {key}")
+    for key, value in model.items():
+        if "_extra_state" in key and not empty_bf16_te_state(value):
+            raise RuntimeError(f"unexpected nonempty BF16 TE state: {key}")
+    return {"backend": "megatron-native", "tensor_count": len(metadata),
+            "extra_state_count": sum("_extra_state" in key for key in model),
+            "all_tensors_equal": expected is not None}
 
 
 def resolve_iteration_dir(source: Path) -> Path:
@@ -133,6 +287,8 @@ def target_name(source_name: str) -> str | None:
     replacements = (
         (".self_attention.dt_bias", ".self_attention.linear_attn.dt_bias"),
         (".self_attention.A_log", ".self_attention.linear_attn.A_log"),
+        # The old critic checkpoint stored this under ``in_proj`` while the
+        # current Slime Qwen3.5 module nests it in ``linear_attn``.
         (".self_attention.in_proj.layer_norm_weight", ".self_attention.input_layernorm.weight"),
         (".self_attention.in_proj.weight.z", ".self_attention.linear_attn.in_proj_z.weight"),
         (".self_attention.in_proj.weight.beta", ".self_attention.linear_attn.in_proj_b.weight"),
@@ -218,8 +374,54 @@ def prepare_state_dict(metadata: Any) -> tuple[dict[str, torch.Tensor], dict[str
 
 def main() -> None:
     args = parse_args()
+    with checkpoint_process_group():
+        convert(args)
+
+
+def original_source(iteration_dir: Path) -> Path:
+    staging = iteration_dir.parent / "staging_manifest.json"
+    if staging.is_file():
+        return Path(json.loads(staging.read_text())["source"]).resolve()
+    return iteration_dir.resolve()
+
+
+def check_reusable_conversion(args, source_dir: Path, output_root: Path):
+    manifest = json.loads((output_root / "model_conversion.json").read_text())
+    expected = dict(format_version=2, model_role=args.model_role,
+                    source_query_groups=args.source_query_groups,
+                    target_query_groups=args.target_query_groups,
+                    num_attention_heads=args.num_attention_heads, head_dim=args.head_dim)
+    for key, value in expected.items():
+        if manifest.get(key) != value:
+            raise RuntimeError(f"cannot reuse conversion: {key} does not match {value!r}")
+    recorded_source = Path(manifest.get("original_source", manifest["source"]))
+    if original_source(recorded_source) != original_source(source_dir):
+        raise RuntimeError("cannot reuse conversion: source checkpoint differs")
+    if Path(manifest["reference"]).resolve() != resolve_iteration_dir(args.reference):
+        raise RuntimeError("cannot reuse conversion: reference checkpoint differs")
+    validation = manifest.get("validation", {})
+    if (validation.get("backend") != "megatron-native"
+            or validation.get("all_tensors_equal") is not True
+            or validation.get("extra_state_count", 0) <= 0):
+        raise RuntimeError("cannot reuse conversion without native tensor equality validation")
+    return manifest
+
+
+def convert(args) -> None:
     source_dir = resolve_iteration_dir(args.source)
     output_root = args.output.resolve()
+    if args.verify_only:
+        print(json.dumps(verify_native_checkpoint(resolve_iteration_dir(output_root)), indent=2), flush=True)
+        return
+    if args.reuse_verified and output_root.exists() and any(output_root.iterdir()):
+        manifest = check_reusable_conversion(args, source_dir, output_root)
+        readback = verify_native_checkpoint(resolve_iteration_dir(output_root))
+        print(json.dumps(dict(reused_checkpoint=str(output_root),
+                              original_validation=manifest["validation"],
+                              readback=readback), indent=2), flush=True)
+        return
+    reference_dir = resolve_iteration_dir(args.reference)
+    reference_tensors, reference_objects = reference_schema(reference_dir)
     output_iteration = output_root / "iter_0000000"
     if output_root.exists() and any(output_root.iterdir()):
         raise FileExistsError(f"output directory is not empty: {output_root}")
@@ -266,22 +468,17 @@ def main() -> None:
 
     output_bytes = sum(tensor.numel() * tensor.element_size() for tensor in output.values())
     print(f"saving {len(output)} tensors ({output_bytes / 2**30:.2f} GiB) to {output_iteration}", flush=True)
-    save_state_dict(output, storage_writer=FileSystemWriter(str(output_iteration)), no_dist=True)
-
-    (output_root / "latest_checkpointed_iteration.txt").write_text("0")
-    (output_iteration / "metadata.json").write_text(
-        json.dumps(
-            {
-                "sharded_backend": "torch_dist",
-                "sharded_backend_version": 1,
-                "common_backend": "torch",
-                "common_backend_version": 1,
-            }
-        )
-        + "\n"
+    # The outer model entry is a logical state-dict path. Storage keys are
+    # specified by ShardedTensor.key and MUST NOT acquire a "model." prefix.
+    save_native_checkpoint(
+        native_model_state(output, reference_tensors, reference_objects,
+                           query_group_ratio=args.target_query_groups // args.source_query_groups),
+        output_iteration,
     )
+    validation = verify_native_checkpoint(output_iteration, output)
     manifest = {
         "source": str(source_dir),
+        "original_source": str(original_source(source_dir)),
         "model_role": args.model_role,
         "source_query_groups": args.source_query_groups,
         "target_query_groups": args.target_query_groups,
@@ -292,8 +489,17 @@ def main() -> None:
         "model_bytes": output_bytes,
         "optimizer_and_rng_dropped": True,
         "output_layer_shape": list(output["output_layer.weight"].shape),
+        "embedding_shape": list(output["embedding.word_embeddings.weight"].shape),
+        "format_version": 2,
+        "reference": str(reference_dir),
+        "validation": validation,
     }
-    (output_root / "qg8_conversion.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (output_root / "model_conversion.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if args.target_query_groups == 8:
+        # Preserve the manifest used by existing TP=8 preflights.
+        (output_root / "qg8_conversion.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    # Publish the tracker only after the real loader and tensor equality pass.
+    (output_root / "latest_checkpointed_iteration.txt").write_text("0")
     print(json.dumps(manifest, indent=2), flush=True)
 
 

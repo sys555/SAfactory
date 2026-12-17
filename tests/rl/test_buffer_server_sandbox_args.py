@@ -15,6 +15,8 @@ def test_sandbox_launcher_args_include_config_and_exact_capacity(monkeypatch) ->
     monkeypatch.setenv("AIEVOBOX_RJOB_CONFIG", "/tmp/config.rjob.yaml")
     monkeypatch.setenv("AIEVOBOX_POOL_MULTIPLIER", "1")
     monkeypatch.setenv("AIEVOBOX_MAX_WORKERS", "64")
+    monkeypatch.setenv("AIEVOBOX_EPISODE_START_WAVE_SIZE", "4")
+    monkeypatch.setenv("AIEVOBOX_EPISODE_START_WAVE_INTERVAL_S", "60")
 
     assert launcher_runtime_args("sandbox") == [
         "--sandbox-config",
@@ -23,6 +25,10 @@ def test_sandbox_launcher_args_include_config_and_exact_capacity(monkeypatch) ->
         "1",
         "--max-workers",
         "64",
+        "--episode-start-wave-size",
+        "4",
+        "--episode-start-wave-interval-s",
+        "60",
     ]
 
 
@@ -31,6 +37,8 @@ def test_rjob_launcher_args_do_not_leak_sandbox_config(monkeypatch) -> None:
     monkeypatch.setenv("AIEVOBOX_RJOB_CONFIG", "/tmp/config.rjob.yaml")
     monkeypatch.delenv("AIEVOBOX_POOL_MULTIPLIER", raising=False)
     monkeypatch.delenv("AIEVOBOX_MAX_WORKERS", raising=False)
+    monkeypatch.delenv("AIEVOBOX_EPISODE_START_WAVE_SIZE", raising=False)
+    monkeypatch.delenv("AIEVOBOX_EPISODE_START_WAVE_INTERVAL_S", raising=False)
 
     assert launcher_runtime_args("rjob") == [
         "--rjob-config",

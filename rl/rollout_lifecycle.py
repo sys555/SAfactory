@@ -7,11 +7,9 @@ def colocate_enabled(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def restart_launcher_each_step(
-    *, evaluation: bool, colocate: bool, batch_scoped: bool = False
-) -> bool:
+def restart_launcher_each_step(*, evaluation: bool, colocate: bool) -> bool:
     """Restart producers whose environments are released after every batch."""
-    return not evaluation and (colocate or batch_scoped)
+    return not evaluation and colocate
 
 
 @dataclass

@@ -64,6 +64,12 @@ export AIEVOBOX_AGENT_ROOT="${PATCH_EVAL_GENERATED_DIR}"
 # out this many times per rollout step.
 export AIEVOBOX_MAX_STEPS="${PATCHEVAL_MAX_STEPS:-60}"
 export AIEVOBOX_ENABLE_EVALUATION="${AIEVOBOX_ENABLE_EVALUATION:-1}"
+# Synchronous held-out validation: evaluate 222 deterministic tasks every
+# five rollout steps, excluding any task present in the train parquet.
+export SAFACTORY_EVAL_INTERVAL="${PATCHEVAL_EVAL_INTERVAL:-5}"
+export SAFACTORY_EVAL_NUM_TASKS="${PATCHEVAL_EVAL_NUM_TASKS:-222}"
+export AIEVOBOX_EVAL_POOL_SIZE="${PATCHEVAL_EVAL_POOL_SIZE:-64}"
+export SAFACTORY_EVAL_EXCLUDE_DATASET="${PATCHEVAL_EVAL_EXCLUDE_DATASET:-/mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/dataset/SWE-bench/SWE-smith/splits/internal-images-seed-20261125/swe_smith.train.parquet}"
 # RJob can scale across the cluster; default higher than docker's 1.
 # Raised from 4 to 16 to fix the rollout throughput bottleneck (SGLang was
 # only seeing #running-req: 1, ~56 tok/s, because only a few agent episodes
@@ -336,10 +342,13 @@ fi
 # =============================================================================
 # 训练时评测配置
 # =============================================================================
-export SAFACTORY_EVAL_INTERVAL=5
-export SAFACTORY_EVAL_DATASET="/mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/dataset/SWE-bench/SWE-smith/splits/internal-images-seed-20261125/swe_smith.validation.parquet"
-export PPO_VALIDATION_CONFIG="${AIEVOBOX_ROOT}/env/coding_agent/coding_agent_swe_smith.validation.rjob.yaml"
-export SAFACTORY_EVAL_NUM_TASKS=100
-export AIEVOBOX_EVAL_POOL_SIZE=64
-export AIEVOBOX_EVAL_MAX_STEPS=1
+export SAFACTORY_EVAL_INTERVAL=1
+export SAFACTORY_EVAL_KIND=swebench_verified
+export SAFACTORY_EVAL_DATASET="${AIEVOBOX_ROOT}/.codex_eval_20261209_swebench_verified_iter59_c16/data/verified.cached468.parquet"
+export PPO_VALIDATION_CONFIG="${AIEVOBOX_ROOT}/.codex_eval_20261209_swebench_verified_iter59_c16/runtime/agent.yaml"
+export AIEVOBOX_EVAL_AGENT_START_CONFIG="${AIEVOBOX_ROOT}/.codex_eval_20261209_swebench_verified_iter59_c16/runtime/agent-start.yaml"
+export SAFACTORY_EVAL_NUM_TASKS=222
+unset SAFACTORY_EVAL_EXCLUDE_DATASET
+export AIEVOBOX_EVAL_POOL_SIZE=16
+export AIEVOBOX_EVAL_MAX_STEPS=64
 export AIEVOBOX_EVAL_DB_ROOT="${AIEVOBOX_ROOT}/rl/eval-db"

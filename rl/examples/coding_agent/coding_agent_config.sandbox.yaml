@@ -1,0 +1,22 @@
+environments:
+  - env_name: coding_agent
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.23.0
+    env_num: 1
+    dataset: /mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/dataset/XiaomiMiMo/MiMo-V2.6-RL-oss/code.parquet
+    dataset_load_mode: parquet_row_ref
+    dataset_columns:
+      - prompt
+      - extra_info
+
+    env_params:
+      task_family: coding_agent
+      agent: codex
+      agent_import_path: coding_agent_codex:OfflineCodex
+      reasoning_effort: medium
+      reward_key: reward
+      reward_source: runner
+      timeout_s: 3600
+      agent_timeout_s: 3000
+      image_prefix: registry-v2.h.pjlab.org.cn/ailab/mimo-v2.6-rl-oss:mimo-v2.6-rl-oss-
+      image_manifest_path: /sandbox-data/coding-agent/mimo-v2.6-rl-oss-target-all.txt
+

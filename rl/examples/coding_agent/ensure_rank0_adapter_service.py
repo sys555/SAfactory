@@ -66,7 +66,9 @@ def ensure_service(*, name: str, rjob_name: str, namespace: str, port: int,
         return "created"
     # Preserve the allocated ClusterIP and any platform metadata.
     patch = {"metadata": {"labels": desired["metadata"]["labels"]},
-             "spec": {"selector": desired["spec"]["selector"],
+             "spec": {"type": "ClusterIP",
+                      "externalName": None,
+                      "selector": desired["spec"]["selector"],
                       "ports": desired["spec"]["ports"]}}
     request("PATCH", target, patch)
     return "updated"

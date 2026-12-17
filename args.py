@@ -79,6 +79,18 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     parser.add_argument("--pool-size", type=int, default=1, help="Base Docker lease pool size")
     parser.add_argument("--multiplier", type=float, default=1.2, help="Warm-pool multiplier")
     parser.add_argument("--max-workers", type=int, default=0, help="0 means use warm-pool size")
+    parser.add_argument(
+        "--episode-start-wave-size",
+        type=int,
+        default=0,
+        help="Maximum episode starts per wave; 0 disables start throttling",
+    )
+    parser.add_argument(
+        "--episode-start-wave-interval-s",
+        type=float,
+        default=0.0,
+        help="Seconds between episode-start waves",
+    )
     parser.add_argument("--docker-bin", type=str, default="docker", help="Docker executable")
     parser.add_argument("--docker-pull-policy", type=str, default="never", choices=["never", "always"])
     parser.add_argument(
@@ -93,7 +105,7 @@ def parse_simulation_args(argv: Sequence[str] | None = None) -> argparse.Namespa
         default=False,
         help="Remove images loaded from --docker-image-archive-dir after their containers finish",
     )
-    parser.add_argument("--docker-startup-concurrency", type=int, default=8)
+    parser.add_argument("--docker-startup-concurrency", type=int, choices=[8], default=8)
     parser.add_argument(
         "--cleanup-docker-container",
         action=argparse.BooleanOptionalAction,

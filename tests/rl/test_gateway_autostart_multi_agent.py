@@ -61,3 +61,12 @@ def test_gateway_config_requires_distinct_valid_opponent_route(monkeypatch, tmp_
     monkeypatch.setenv("RL_OPPONENT_BASE_URL", "10.0.0.8:30000/v1")
     with pytest.raises(ValueError, match="absolute http"):
         gateway_autostart.build_gateway_config(aievobox_root=str(tmp_path))
+
+
+def test_explicit_database_overrides_training_database(monkeypatch, tmp_path):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("AIEVOBOX_DB_URL", "sqlite:///training.db")
+    config = gateway_autostart.build_gateway_config(
+        aievobox_root=str(tmp_path), db_url="sqlite:///validation.db"
+    )
+    assert config["storage_config"]["db_url"] == "sqlite:///validation.db"

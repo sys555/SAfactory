@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import shlex
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -68,6 +69,15 @@ class SandboxEpisodeRunner:
         artifact_path = result_artifact_path(request).replace(
             "/app/results/", "/sandbox-data/results/", 1,
         )
+        direct_attempt = artifact_required and str(
+            request.env_params.get("execution_backend")
+            or lease.env_params.get("execution_backend") or ""
+        ).strip().lower() == "swe_direct"
+        if direct_attempt:
+            # A resumed session can move to another Sandbox UID. Never reopen
+            # files owned by a previous attempt or parse its native agent logs.
+            artifact = PurePosixPath(artifact_path)
+            artifact_path = str(artifact.parent / "attempts" / uuid.uuid4().hex / artifact.name)
         env["SAFACTORY_RESULT_PATH"] = artifact_path
         command = "env "
         command += " ".join(shlex.quote(f"{key}={value}") for key, value in env.items())
@@ -76,7 +86,7 @@ class SandboxEpisodeRunner:
             shell_command = f"cd {shlex.quote(lease.workdir)} && {shell_command}"
         command += f" sh -lc {shlex.quote(shell_command)} < {shlex.quote(payload_path)}"
         session_dir = PurePosixPath(artifact_path).parent
-        if artifact_required:
+        if artifact_required and not direct_attempt:
             # Resume retries reuse the session id. Remove the previous Harbor
             # job as well as its summary so this attempt cannot consume stale
             # trial results from an earlier Sandbox instance.

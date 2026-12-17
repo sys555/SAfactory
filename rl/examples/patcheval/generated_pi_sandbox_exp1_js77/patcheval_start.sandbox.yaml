@@ -17,6 +17,7 @@ agents:
         PATCHEVAL_PI_CONTEXT_LIMIT: '131072'
         PATCHEVAL_PI_OUTPUT_LIMIT: '32768'
         PYTHONPATH: /work/safactory
+        SAFACTORY_PATCHEVAL_EXECUTION_BACKEND: patcheval_direct
         SAFACTORY_DOCKER_STORAGE_DRIVER: vfs
         PATCHEVAL_PI_RUNTIME_ROOT: /sandbox-data/results/patcheval/pi-runtime.tar.gz
         SAFACTORY_RUNTIME_IMAGE_CACHE_DIR: /sandbox-data/results/patcheval-image-cache

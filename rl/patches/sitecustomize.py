@@ -20,6 +20,7 @@ _AVAILABLE_PATCHES = {
     "log_probs_fallback",
     "pynvml_compat",
     "spread_placement",
+    "sglang_responses_usage_compat",
 }
 
 # A failed force-recompute patch would silently change the training algorithm,
@@ -27,6 +28,7 @@ _AVAILABLE_PATCHES = {
 _REQUIRED_PATCHES = {
     "exclusive_gpu_topology",
     "force_log_probs_recompute",
+    "sglang_responses_usage_compat",
 }
 
 

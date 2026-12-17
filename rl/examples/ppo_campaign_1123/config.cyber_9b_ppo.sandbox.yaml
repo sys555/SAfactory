@@ -1,0 +1,45 @@
+sandbox:
+  domain: deepenv.sandbox.pjlab.org.cn
+  protocol: http
+  project: ""
+  project_env: OPEN_SANDBOX_PROJECT
+  api_key_env: OPEN_SANDBOX_API_KEY
+  gateway_base_url: ""
+  command_port: 44772
+  network:
+    allow:
+      - s-20261202145226-nhkpv.ailab-evobox.pjh-service.org.cn
+      - "*.pjh-service.org.cn"
+      - registry-v2.h.pjlab.org.cn
+      - ssd1.h.pjlab.org.cn
+    deny: []
+  lifecycle_minutes: 30
+  request_timeout_s: 60
+  create_timeout_s: 900
+  create_max_attempts: 6
+  create_retry_backoff_s: 2
+  bootstrap_timeout_s: 180
+  cancel_timeout_s: 15
+  command_timeout_s: 1200
+  # Provision the 24-instance pool in small waves. Starting 24 nested Docker
+  # daemons and loading their image archives at once can stall containerd or
+  # make CyberArena's first container.start() exceed its 60s API timeout.
+  startup_concurrency: 8
+  idle_entrypoint: [tail, -f, /dev/null]
+  poll_interval_s: 2
+  result_artifact_root: /sandbox-data/results
+  use_server_proxy: true
+  skip_health_check: false
+  cleanup_on_finish: true
+  volumes:
+    - name: project-default-afs
+      mountPath: /sandbox-data
+      readOnly: false
+    - name: project-default-afs
+      subPath: results
+      mountPath: /sandbox-data/results
+      readOnly: false
+    - name: project-default-afs
+      subPath: repo/SAfactory/env
+      mountPath: /mnt/shared-storage-user/leishanzhe/repo/SAfactory/env
+      readOnly: true

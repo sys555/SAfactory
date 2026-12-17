@@ -53,9 +53,10 @@ _SANDBOX_DEFAULT_CONFIG: Dict[str, Any] = {
     "lifecycle_minutes": 120,
     "request_timeout_s": 60.0,
     "create_timeout_s": 600.0,
-    "create_max_attempts": 6,
-    "create_retry_backoff_s": 2.0,
     "bootstrap_timeout_s": 120.0,
+    "health_probe_timeout_s": 5.0,
+    "embedded_file_max_attempts": 3,
+    "embedded_file_retry_backoff_s": 0.5,
     "cancel_timeout_s": 10.0,
     "command_timeout_s": 720.0,
     "startup_concurrency": 8,
@@ -74,7 +75,8 @@ _SANDBOX_DEFAULT_CONFIG: Dict[str, Any] = {
 
 _SANDBOX_TIMEOUT_KEYS = (
     "request_timeout_s", "create_timeout_s", "bootstrap_timeout_s",
-    "cancel_timeout_s", "command_timeout_s", "poll_interval_s",
+    "health_probe_timeout_s", "cancel_timeout_s", "command_timeout_s",
+    "poll_interval_s",
 )
 _SANDBOX_BOOL_KEYS = ("cleanup_on_finish", "use_server_proxy", "skip_health_check")
 
@@ -299,7 +301,7 @@ def _normalize_sandbox_config(
     for key, minimum, maximum in (
         ("command_port", 1, 65535), ("lifecycle_minutes", 3, 1440),
         ("startup_concurrency", 1, None),
-        ("create_max_attempts", 1, None),
+        ("embedded_file_max_attempts", 1, None),
     ):
         raw_value = agent_cfg.get(key)
         if raw_value is None:
@@ -312,8 +314,8 @@ def _normalize_sandbox_config(
         if raw_value is None:
             raw_value = global_cfg.get(key) or _SANDBOX_DEFAULT_CONFIG[key]
         merged[key] = max(minimum, float(raw_value))
-    merged["create_retry_backoff_s"] = max(
-        0.0, float(merged.get("create_retry_backoff_s") or 0.0)
+    merged["embedded_file_retry_backoff_s"] = max(
+        0.0, float(merged.get("embedded_file_retry_backoff_s") or 0.0)
     )
     for key in _SANDBOX_BOOL_KEYS:
         merged[key] = _as_bool(merged[key], default=bool(_SANDBOX_DEFAULT_CONFIG[key]))
@@ -461,7 +463,7 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
             getattr(args, "docker_image_archive_dir", "") or ""
         ).strip(),
         cleanup_docker_image=bool(getattr(args, "cleanup_docker_image", False)),
-        docker_startup_concurrency=max(1, int(args.docker_startup_concurrency or 1)),
+        docker_startup_concurrency=8,
         agent_start_timeout_grace_s=_float_at_least(
             getattr(args, "agent_start_timeout_grace_s", 120.0),
             default=120.0,
@@ -549,6 +551,13 @@ def load_simulation_run_config(args: Any) -> SimulationRunConfig:
             getattr(args, "cleanup_stale_docker_containers", True)
         ),
         max_workers=max_workers,
+        episode_start_wave_size=max(
+            0, int(getattr(args, "episode_start_wave_size", 0) or 0)
+        ),
+        episode_start_wave_interval_s=max(
+            0.0,
+            float(getattr(args, "episode_start_wave_interval_s", 0.0) or 0.0),
+        ),
         rebuild_table=bool(args.rebuild_table),
         resume=bool(getattr(args, "resume", False)),
         confirm_cloud_delete_job_id=str(
@@ -674,7 +683,7 @@ def build_manager_runtime_config(cfg: SimulationRunConfig) -> Dict[str, Any]:
                 "pull_policy": cfg.docker_pull_policy,
                 "image_archive_dir": cfg.docker_image_archive_dir,
                 "cleanup_image_on_finish": bool(cfg.cleanup_docker_image),
-                "startup_concurrency": int(cfg.docker_startup_concurrency),
+                "startup_concurrency": 8,
                 "cleanup_container_on_finish": bool(cfg.cleanup_docker_container),
                 "remove_on_close": bool(cfg.cleanup_docker_container),
                 "cleanup_stale_on_start": bool(

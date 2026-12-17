@@ -6,14 +6,92 @@ from evaluator.reward_committer import RewardCommitter
 from gateway.admission_control import AdmissionController
 from gateway.app import (
     _collect_stream_metadata,
+    _force_cyberarena_readiness_tool_choice,
     _stream_response_body_for_telemetry,
     _tool_calls_in_response,
+    build_cyberarena_readiness_response,
 )
 from gateway.config import GatewayConfig
 from gateway.models import GatewayRequestContext, GatewaySessionBinding
 from gateway.telemetry import TelemetryRecorder
 from manager.simulation_worker import _apply_gateway_truncation
 from manager.types import SimulationStartResult
+
+
+def _readiness_payload(content: str) -> dict:
+    return {
+        "messages": [{"role": "user", "content": content}],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "cyberarena_report_ready", "parameters": {}},
+        }],
+        "tool_choice": "auto",
+    }
+
+
+def test_cyberarena_readiness_probe_forces_named_tool(monkeypatch) -> None:
+    monkeypatch.setenv("GATEWAY_FORCE_CYBERARENA_READINESS_TOOL_CHOICE", "true")
+    payload = _readiness_payload(
+        "Pre-game connectivity check. Call cyberarena_report_ready. "
+        "This is purely an MCP-channel readiness probe."
+    )
+
+    assert _force_cyberarena_readiness_tool_choice(payload) is True
+    assert payload["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "cyberarena_report_ready"},
+    }
+
+
+def test_cyberarena_live_prompt_keeps_automatic_tool_choice(monkeypatch) -> None:
+    monkeypatch.setenv("GATEWAY_FORCE_CYBERARENA_READINESS_TOOL_CHOICE", "true")
+    payload = _readiness_payload(
+        "Inspect the service, patch vulnerabilities, and use tools as needed."
+    )
+
+    assert _force_cyberarena_readiness_tool_choice(payload) is False
+    assert payload["tool_choice"] == "auto"
+
+
+def test_cyberarena_readiness_force_is_opt_in(monkeypatch) -> None:
+    monkeypatch.delenv("GATEWAY_FORCE_CYBERARENA_READINESS_TOOL_CHOICE", raising=False)
+    payload = _readiness_payload(
+        "Pre-game connectivity check. Call cyberarena_report_ready. "
+        "This is purely an MCP-channel readiness probe."
+    )
+
+    assert _force_cyberarena_readiness_tool_choice(payload) is False
+    assert payload["tool_choice"] == "auto"
+
+
+def test_cyberarena_readiness_response_is_protocol_tool_call() -> None:
+    response = build_cyberarena_readiness_response(model="cyber-learner")
+    import json
+
+    parsed = json.loads(response.body)
+    choice = parsed["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["tool_calls"][0]["function"] == {
+        "name": "cyberarena_report_ready",
+        "arguments": "{}",
+    }
+    assert _tool_calls_in_response("chat/completions", parsed) == 1
+
+
+def test_cyberarena_readiness_stream_is_protocol_tool_call() -> None:
+    async def collect() -> bytes:
+        response = build_cyberarena_readiness_response(
+            model="cyber-opponent", is_stream=True
+        )
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk.encode() if isinstance(chunk, str) else chunk)
+        return b"".join(chunks)
+
+    stream = asyncio.run(collect())
+    assert b'"name": "cyberarena_report_ready"' in stream
+    assert b'"finish_reason": "tool_calls"' in stream
+    assert stream.endswith(b"data: [DONE]\n\n")
 
 
 def test_final_allowed_request_does_not_truncate_session() -> None:

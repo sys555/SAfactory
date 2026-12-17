@@ -108,7 +108,8 @@ class DockerContainerBackend(ClusterBackend):
 
         self.docker_bin = str(self._docker_cfg.get("bin", "docker") or "docker")
         self._name_prefix = _safe_name(str(self._docker_cfg.get("name_prefix", "safactory-runtime")))
-        self._startup_concurrency = max(1, int(self._docker_cfg.get("startup_concurrency", 8) or 8))
+        self._docker_cfg["startup_concurrency"] = 8
+        self._startup_concurrency = 8
         self._cleanup_container_on_finish = bool(self._docker_cfg.get("cleanup_container_on_finish", True))
         self._remove_on_close = bool(
             self._docker_cfg.get("remove_on_close", self._cleanup_container_on_finish)

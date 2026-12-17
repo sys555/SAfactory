@@ -52,9 +52,7 @@ class RJobClusterBackend(ClusterBackend):
         self._cluster_cfg = dict(cluster_cfg or {})
         self._rjob_cfg = dict(self._cluster_cfg.get("rjob", {}) or {})
         self._env_types = dict(self._cluster_cfg.get("env_types", {}) or {})
-        self.startup_concurrency = max(
-            1, int(self._rjob_cfg.get("submit_concurrency", 0) or 1)
-        )
+        self.startup_concurrency = 8
         self._clients: Dict[tuple[Any, ...], Any] = {}
 
     async def start(self, plan: BindingPlan) -> None:

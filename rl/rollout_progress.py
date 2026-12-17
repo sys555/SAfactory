@@ -90,7 +90,13 @@ class RolloutProgress:
             self.last_acked_batch = previous_batch
             raise
 
-    async def terminal_rows(self, manager, *, page_size: int = 500) -> list[dict]:
+    async def terminal_rows(
+        self,
+        manager,
+        *,
+        page_size: int = 500,
+        llm_model: str | None = None,
+    ) -> list[dict]:
         """Fetch terminal rows for completed environments in unacknowledged groups.
 
         Environments are inserted before execution and may finish out of primary-key
@@ -116,9 +122,11 @@ class RolloutProgress:
 
         rows: list[dict] = []
         for offset in range(0, len(finished_ids), page_size):
+            terminal_kwargs = {"llm_model": llm_model} if llm_model else {}
             rows.extend(
                 await manager.list_terminal_steps_for_sessions(
-                    finished_ids[offset : offset + page_size]
+                    finished_ids[offset : offset + page_size],
+                    **terminal_kwargs,
                 )
             )
         return rows

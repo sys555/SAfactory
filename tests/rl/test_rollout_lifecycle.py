@@ -11,15 +11,6 @@ def test_non_colocate_launcher_stays_resident_between_steps() -> None:
     assert restart_launcher_each_step(evaluation=False, colocate=False) is False
 
 
-def test_batch_scoped_non_colocate_launcher_restarts_between_steps() -> None:
-    assert restart_launcher_each_step(
-        evaluation=False, colocate=False, batch_scoped=True
-    ) is True
-    assert restart_launcher_each_step(
-        evaluation=True, colocate=False, batch_scoped=True
-    ) is False
-
-
 def test_colocate_launcher_restarts_between_training_steps() -> None:
     assert restart_launcher_each_step(evaluation=False, colocate=True) is True
     assert restart_launcher_each_step(evaluation=True, colocate=True) is False

@@ -16,6 +16,14 @@ export MODEL_SCRIPT="${PATCHEVAL_QWEN38_27B_BASE_MODEL_SCRIPT:-/root/slime/scrip
 export TP_SIZE=4 PP_SIZE=2 CP_SIZE=1 EP_SIZE=1 ETP_SIZE=1
 export SAVE_INTERVAL="${PATCHEVAL_27B_SAVE_INTERVAL:-60}"
 
+# Keep validation pointed at the final run-local generated config after this
+# wrapper selects the base 27B topology.
+export SAFACTORY_EVAL_DATASET="${AIEVOBOX_AGENT_CONFIG}"
+export PPO_VALIDATION_CONFIG="${AIEVOBOX_AGENT_CONFIG}"
+export AIEVOBOX_EVAL_AGENT_CONFIG="${AIEVOBOX_AGENT_CONFIG}"
+export AIEVOBOX_EVAL_AGENT_START_CONFIG="${AIEVOBOX_AGENT_START_CONFIG}"
+export AIEVOBOX_EVAL_DB_ROOT="${PATCHEVAL_EVAL_DB_ROOT:-${LOG_ROOT}/eval-db}"
+
 # 32 actor + 16 critic + 16 rollout = 64 GPUs. Trainer roles use TP=4/PP=2;
 # rollout uses eight two-GPU engines.
 export ACTOR_NUM_NODES=4 ACTOR_NUM_GPUS_PER_NODE=8

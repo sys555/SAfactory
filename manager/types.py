@@ -79,6 +79,8 @@ class SimulationRunConfig:
     cleanup_docker_container: bool = True
     cleanup_stale_docker_containers: bool = True
     max_workers: Optional[int] = None
+    episode_start_wave_size: int = 0
+    episode_start_wave_interval_s: float = 0.0
     rebuild_table: bool = False
     resume: bool = False
     confirm_cloud_delete_job_id: str = ""

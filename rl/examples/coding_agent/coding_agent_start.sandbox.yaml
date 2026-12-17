@@ -1,0 +1,52 @@
+agent_name: coding_agent
+
+container:
+  workdir: /work
+  runner_entrypoint:
+    source: ../../../env/coding_agent/runner.py
+    target: /work/safactory/runner.py
+    command: /opt/harbor-env/bin/python /work/safactory/runner.py
+
+  env:
+    OPENAI_API_KEY: EMPTY
+    HARBOR_TELEMETRY: "0"
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    PYTHONPATH: /work/safactory
+    SAFACTORY_DOCKER_MODE: sandbox
+    SAFACTORY_DOCKER_STORAGE_DRIVER: vfs
+    SAFACTORY_DOCKER_MAX_CONCURRENT_DOWNLOADS: "1"
+    SAFACTORY_DOCKER_MAX_DOWNLOAD_ATTEMPTS: "10"
+    SAFACTORY_DOCKER_PULL_RETRIES: "10"
+    SAFACTORY_DOCKER_PULL_TIMEOUT_S: "900"
+    SAFACTORY_REGISTRY_HOST_IP: "10.102.254.2"
+    SAFACTORY_RUNTIME_IMAGE_CACHE_DIR: /sandbox-data/results/coding-agent-runtime-image-cache
+    SAFACTORY_RUNTIME_IMAGE_CACHE_WAIT_TIMEOUT_S: "1800"
+    DOCKER_HOST: unix:///var/run/docker.sock
+    SAFACTORY_CODEX_NATIVE_TARBALL: /sandbox-data/coding-agent/toolchain/openai-codex-0.162.1-linux-x64.tgz
+    NO_PROXY: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,.pjlab.org.cn,.pjh-service.org.cn
+    no_proxy: 127.0.0.1,localhost,10.0.0.0/8,100.96.0.0/12,.pjlab.org.cn,.pjh-service.org.cn
+
+sandbox:
+  command_port: 44772
+  idle_entrypoint: [tail, -f, /dev/null]
+  resource:
+    cpu: "3"
+    memory: 7Gi
+  extensions:
+    runtimeClassName: sysbox-runc
+    fuse: "true"
+  lifecycle_minutes: 60
+  cleanup_on_finish: true
+  embedded_files:
+    - source: ../../../env/coding_agent/harbor_codex.py
+      target: /work/safactory/coding_agent_codex.py
+    - source: ../../../env/coding_agent/task_materializer.py
+      target: /work/safactory/task_materializer.py
+    - source: ../../../env/harbor/runner.py
+      target: /work/safactory/harbor_runner.py
+    - source: ../../../env/harbor/bundle_materializer.py
+      target: /work/safactory/bundle_materializer.py
+    - source: ../../../env/tmax/image_archive_loader.py
+      target: /work/safactory/image_archive_loader.py
+

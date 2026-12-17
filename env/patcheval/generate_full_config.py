@@ -417,6 +417,7 @@ def write_configs(
                 "target": "/work/safactory/sandbox_runner.py",
                 "command": "/opt/harbor-env/bin/python /work/safactory/sandbox_runner.py"},
                 "env": {**container_env, "PYTHONPATH": "/work/safactory",
+                        "SAFACTORY_PATCHEVAL_EXECUTION_BACKEND": "patcheval_direct",
                         "SAFACTORY_DOCKER_STORAGE_DRIVER": "vfs",
                         "PATCHEVAL_PI_RUNTIME_ROOT": sandbox_pi_runtime_root,
                         "SAFACTORY_RUNTIME_IMAGE_CACHE_DIR": sandbox_image_cache_dir}},
@@ -587,6 +588,7 @@ def write_configs(
         }
         if mode == "sandbox":
             env_params["patcheval_runtime"] = "sandbox"
+            env_params["execution_backend"] = "patcheval_direct"
         if mode == "rjob":
             # RJob pods cannot reach the k8s-internal docker proxy, and the
             # docker-only host.docker.internal / pod IP are not meaningful

@@ -346,6 +346,7 @@ class DataManager:
         session_ids: List[str],
         *,
         job_id: Optional[str] = None,
+        llm_model: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Return terminal step rows for a batch of sessions (used by the RL buffer)."""
         if not session_ids:
@@ -353,6 +354,7 @@ class DataManager:
         return await self._strategy.list_session_step_rows(SessionStepQuery(
             job_id=job_id or self.job_id or None,
             session_ids=tuple(session_ids),
+            llm_model=llm_model,
             is_terminal=True,
         ))
 

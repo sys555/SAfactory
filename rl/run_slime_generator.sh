@@ -187,6 +187,9 @@ ROLLOUT_ARGS=(
   --global-batch-size "${RL_GLOBAL_BATCH_SIZE}"
   --loss-mask-type "${LOSS_MASK_TYPE}"
 )
+if [[ -n "${ROLLOUT_TASK_TYPE:-}" ]]; then
+  ROLLOUT_ARGS+=(--rollout-task-type "${ROLLOUT_TASK_TYPE}")
+fi
 if [[ -n "${SLIME_ROLLOUT_TOP_P:-}" ]]; then
   ROLLOUT_ARGS+=(--rollout-top-p "${SLIME_ROLLOUT_TOP_P}")
 fi
@@ -195,6 +198,36 @@ if [[ -n "${NUM_STEPS_PER_ROLLOUT:-}" ]]; then
 fi
 if [[ -n "${CUSTOM_REWARD_POST_PROCESS_PATH:-}" ]]; then
   ROLLOUT_ARGS+=(--custom-reward-post-process-path "${CUSTOM_REWARD_POST_PROCESS_PATH}")
+fi
+
+# Native Slime eval is blocking by design.  The SAfactory rollout function
+# switches to its isolated validation producer when evaluation=True.
+EVAL_ARGS=()
+if [[ -n "${SAFACTORY_EVAL_INTERVAL:-}" ]]; then
+  : "${PPO_VALIDATION_CONFIG:?SAFACTORY_EVAL_INTERVAL requires PPO_VALIDATION_CONFIG}"
+  if [[ "${SAFACTORY_EVAL_KIND:-swe_smith}" == "patcheval" || "${SAFACTORY_EVAL_KIND:-swe_smith}" == "patch_eval" ]]; then
+    eval_dataset="${SAFACTORY_EVAL_DATASET:-${AIEVOBOX_AGENT_CONFIG}}"
+    eval_name="patcheval_validation"
+  else
+    eval_dataset="${SAFACTORY_EVAL_DATASET:-/mnt/shared-storage-user/evobox-share-gpfs2/leishanzhe/dataset/SWE-bench/SWE-smith/splits/internal-images-seed-20261125/swe_smith.validation.parquet}"
+    eval_name="swe_smith_validation"
+    if [[ "${SAFACTORY_EVAL_KIND:-}" == "swebench_verified" ]]; then
+      eval_name="swebench_verified_validation"
+    fi
+  fi
+  require_file "${eval_dataset}" "SAFACTORY_EVAL_DATASET"
+  if [[ -n "${SAFACTORY_EVAL_EXCLUDE_DATASET:-}" ]]; then
+    require_file "${SAFACTORY_EVAL_EXCLUDE_DATASET}" "SAFACTORY_EVAL_EXCLUDE_DATASET"
+  fi
+  EVAL_ARGS+=(
+    --eval-interval "${SAFACTORY_EVAL_INTERVAL}"
+    --eval-prompt-data "${eval_name}" "${eval_dataset}"
+    --n-samples-per-eval-prompt 1
+    --eval-function-path "rl.slime_generator.generate_rollout"
+  )
+  if is_true "${SAFACTORY_SKIP_EVAL_BEFORE_TRAIN:-true}"; then
+    EVAL_ARGS+=(--skip-eval-before-train)
+  fi
 fi
 
 MEGATRON_ARGS=(
@@ -488,13 +521,15 @@ RUNTIME_ENV_JSON="{\
     \"AIEVOBOX_TRAININFO_WORKERS\": \"${AIEVOBOX_TRAININFO_WORKERS}\",\
     \"AIEVOBOX_POOL_SIZE\": \"${AIEVOBOX_POOL_SIZE:-0}\",\
     \"AIEVOBOX_ROLLOUT_WATCHDOG_ENABLED\": \"${AIEVOBOX_ROLLOUT_WATCHDOG_ENABLED:-true}\",\
-    \"AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH\": \"${AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH:-false}\",\
     \"AIEVOBOX_ROLLOUT_POLL_TIMEOUT_S\": \"${AIEVOBOX_ROLLOUT_POLL_TIMEOUT_S:-30}\",\
     \"AIEVOBOX_ROLLOUT_FETCH_INTERVAL_S\": \"${AIEVOBOX_ROLLOUT_FETCH_INTERVAL_S:-5}\",\
+    \"AIEVOBOX_START_ROLLOUT_TIMEOUT_S\": \"${AIEVOBOX_START_ROLLOUT_TIMEOUT_S:-120}\",\
+    \"AIEVOBOX_ROLLOUT_CONTROL_TIMEOUT_S\": \"${AIEVOBOX_ROLLOUT_CONTROL_TIMEOUT_S:-120}\",\
     \"LLM_PROXY_URL\": \"${LLM_PROXY_URL}\",\
     \"ROLLOUT_BUFFER_URL\": \"${ROLLOUT_BUFFER_URL}\",\
     \"SLIME_ROLLBUF_RESTART_TRAINING\": \"${SLIME_ROLLBUF_RESTART_TRAINING}\",\
     \"RL_OFF_BY_N\": \"${RL_OFF_BY_N}\",\
+    \"ROLLOUT_NUM_PROCESS\": \"${ROLLOUT_NUM_PROCESS:-${RL_GLOBAL_BATCH_SIZE}}\",\
     \"DAPO_filter\": \"${DAPO_filter}\",\
     \"LLM_PROXY_ENABLE_CONSOLE_LOG\": \"${LLM_PROXY_ENABLE_CONSOLE_LOG}\",\
     \"AIEVOBOX_DEBUG_CACHE_PROCESSOR_COMPARE\": \"${AIEVOBOX_DEBUG_CACHE_PROCESSOR_COMPARE:-0}\",\
@@ -515,12 +550,34 @@ RUNTIME_ENV_JSON="{\
     \"PPO_PHYSICAL_ROLLOUT_GPUS\": \"${PPO_PHYSICAL_ROLLOUT_GPUS:-}\",\
     \"PPO_GPU_NODE_COUNT\": \"${PPO_GPU_NODE_COUNT:-}\",\
     \"PPO_GPUS_PER_NODE\": \"${PPO_GPUS_PER_NODE:-}\",\
+    \"PPO_PLACEMENT_ROLES\": \"${PPO_PLACEMENT_ROLES:-}\",\
+    \"PPO_TOPOLOGY_REQUIRE_CLUSTER_COVERAGE\": \"${PPO_TOPOLOGY_REQUIRE_CLUSTER_COVERAGE:-true}\",\
+    \"PPO_ROLLOUT_MANAGER_NODE_IP\": \"${PPO_ROLLOUT_MANAGER_NODE_IP:-}\",\
+    \"SAFACTORY_DUAL_POLICY_PPO\": \"${SAFACTORY_DUAL_POLICY_PPO:-false}\",\
+    \"SAFACTORY_POLICY_ID\": \"${SAFACTORY_POLICY_ID:-}\",\
+    \"SAFACTORY_POLICY_MODEL\": \"${SAFACTORY_POLICY_MODEL:-}\",\
+    \"SAFACTORY_DUAL_POLICY_PEER_ID\": \"${SAFACTORY_DUAL_POLICY_PEER_ID:-}\",\
+    \"SAFACTORY_DUAL_POLICY_COORD_ROOT\": \"${SAFACTORY_DUAL_POLICY_COORD_ROOT:-}\",\
+    \"AIEVOBOX_JOB_SESSION\": \"${AIEVOBOX_JOB_SESSION:-}\",\
+    \"RL_MODEL\": \"${RL_MODEL:-}\",\
     \"ACTOR_NUM_NODES\": \"${ACTOR_NUM_NODES:-}\",\
     \"ACTOR_NUM_GPUS_PER_NODE\": \"${ACTOR_NUM_GPUS_PER_NODE:-}\",\
     \"CRITIC_NUM_NODES\": \"${CRITIC_NUM_NODES:-}\",\
     \"CRITIC_NUM_GPUS_PER_NODE\": \"${CRITIC_NUM_GPUS_PER_NODE:-}\",\
     \"FUSED_VOCAB_LOGPROB\": \"${FUSED_VOCAB_LOGPROB:-0}\",\
-    \"FUSED_VOCAB_CHUNK\": \"${FUSED_VOCAB_CHUNK:-4096}\"\
+    \"FUSED_VOCAB_CHUNK\": \"${FUSED_VOCAB_CHUNK:-4096}\",\
+    \"AIEVOBOX_EVAL_POOL_SIZE\": \"${AIEVOBOX_EVAL_POOL_SIZE:-}\",\
+    \"AIEVOBOX_EVAL_MAX_STEPS\": \"${AIEVOBOX_EVAL_MAX_STEPS:-1}\",\
+    \"AIEVOBOX_EVAL_DB_ROOT\": \"${AIEVOBOX_EVAL_DB_ROOT:-}\",\
+    \"AIEVOBOX_EVAL_AGENT_CONFIG\": \"${AIEVOBOX_EVAL_AGENT_CONFIG:-}\",\
+    \"AIEVOBOX_EVAL_AGENT_START_CONFIG\": \"${AIEVOBOX_EVAL_AGENT_START_CONFIG:-}\",\
+    \"PPO_VALIDATION_CONFIG\": \"${PPO_VALIDATION_CONFIG:-}\",\
+    \"CODING_PPO_VALIDATION_CONFIG\": \"${CODING_PPO_VALIDATION_CONFIG:-}\",\
+    \"SAFACTORY_EVAL_DATASET\": \"${SAFACTORY_EVAL_DATASET:-}\",\
+    \"SAFACTORY_EVAL_EXCLUDE_DATASET\": \"${SAFACTORY_EVAL_EXCLUDE_DATASET:-}\",\
+    \"SAFACTORY_EVAL_KIND\": \"${SAFACTORY_EVAL_KIND:-swe_smith}\",\
+    \"SAFACTORY_EVAL_NUM_TASKS\": \"${SAFACTORY_EVAL_NUM_TASKS:-222}\",\
+    \"SAFACTORY_EVAL_TIMEOUT_S\": \"${SAFACTORY_EVAL_TIMEOUT_S:-4200}\"\
   }\
 }"
 
@@ -582,4 +639,5 @@ fi
   "${SGLANG_ARGS[@]}" \
   "${COLOCATE_ARGS[@]}" \
   "${TEACHER_ARGS[@]}" \
+  "${EVAL_ARGS[@]}" \
   2>&1 | tee "${AIEVOBOX_RUN_DIR}/slime.log"

@@ -45,6 +45,7 @@ class RewardCommitter:
         *,
         session_id: str,
         eval_result: EvalResult,
+        llm_model: str | None = None,
     ) -> None:
         if eval_result.status not in {
             EvalStatus.SUCCEEDED,
@@ -81,6 +82,7 @@ class RewardCommitter:
                 await self._commit_data_manager(
                     session_id=session_id,
                     eval_result=eval_result,
+                    llm_model=llm_model,
                 )
             log.info(
                 "EVAL REWARD commit complete: session=%s score=%.4f",
@@ -100,12 +102,19 @@ class RewardCommitter:
         *,
         session_id: str,
         eval_result: EvalResult,
+        llm_model: str | None = None,
     ) -> None:
         truncated = eval_result.status in {
             EvalStatus.TRUNCATED,
             EvalStatus.TRUNCATED.value,
         }
-        rows, target = await self._read_reward_target(session_id)
+        if llm_model is None:
+            # Preserve the original call shape for custom/test implementations.
+            rows, target = await self._read_reward_target(session_id)
+        else:
+            rows, target = await self._read_reward_target(
+                session_id, llm_model=llm_model
+            )
         log.info(
             "EVAL REWARD rows: session=%s total_rows=%d target_found=%s",
             session_id,
@@ -198,20 +207,23 @@ class RewardCommitter:
     async def _read_reward_target(
         self,
         session_id: str,
+        *,
+        llm_model: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-        use_gateway_target = self.gateway_client is not None and bool(self.llm_model)
+        target_model = self.llm_model if llm_model is None else str(llm_model)
+        use_gateway_target = self.gateway_client is not None and bool(target_model)
         target_step_id: int | None = None
         if use_gateway_target:
             try:
                 target_step_id = await self.gateway_client.get_latest_success_step(
                     session_id,
-                    self.llm_model,
+                    target_model,
                 )
             except Exception as exc:
                 log.warning(
                     "EVAL REWARD gateway target lookup failed; using DB fallback: session=%s model=%s error=%s",
                     session_id,
-                    self.llm_model,
+                    target_model,
                     exc,
                 )
 
@@ -222,7 +234,7 @@ class RewardCommitter:
                     session_id,
                     job_id=self.data_manager.job_id,
                     step_id=target_step_id,
-                    llm_model=self.llm_model,
+                    llm_model=target_model,
                     checkout_latest=True,
                 )
                 target = select_reward_target(
@@ -237,7 +249,7 @@ class RewardCommitter:
                 "EVAL REWARD gateway target not visible after retries: "
                 "session=%s model=%s step_id=%s retries=%d",
                 session_id,
-                self.llm_model,
+                target_model,
                 target_step_id,
                 self.db_read_retries,
             )
@@ -254,7 +266,7 @@ class RewardCommitter:
 
         return rows, select_reward_target(
             rows,
-            llm_model=self.llm_model if use_gateway_target else None,
+            llm_model=target_model if use_gateway_target else None,
             require_http_200=use_gateway_target,
         )
 

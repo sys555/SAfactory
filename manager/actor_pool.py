@@ -404,7 +404,7 @@ class _LegacyDockerAllocator:
 
     def __init__(self, docker: Any, startup_concurrency: int) -> None:
         self._docker = docker
-        self.startup_concurrency = max(1, int(startup_concurrency or 1))
+        self.startup_concurrency = 8
 
     async def start(self, _plan) -> None:
         return

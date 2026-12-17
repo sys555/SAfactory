@@ -30,6 +30,10 @@ if [[ "${PPO_SCHEDULE_EXTERNAL_GPUS}" -gt 0 ]]; then
 fi
 bash "${PPO_PHASE_SCRIPT_DIR}/preflight.sh" "${preflight_args[@]}"
 
+if [[ "${2:-}" == --preflight ]]; then
+  exit 0
+fi
+
 bash "${PPO_PHASE_REPO_ROOT}/rl/run_buffer_server.sh" "${ENV_FILE}" \
   >"${AIEVOBOX_RUN_DIR}/buffer-launcher.log" 2>&1 &
 BUFFER_PID=$!

@@ -92,7 +92,8 @@ def load_recipe_environment(secrets_file: Path, env_file: Path) -> dict[str, str
 
 
 def check_recipe(
-    env: dict[str, str], gateway_base_url: str, expected_upstream: str, profile: str
+    env: dict[str, str], gateway_base_url: str, expected_upstream: str, profile: str,
+    defer_external_critic_conversion: bool = False,
 ) -> None:
     exact = {
         "ADVANTAGE_ESTIMATOR": "ppo",
@@ -112,6 +113,16 @@ def check_recipe(
         "PPO_GPUS_PER_NODE": "8",
         "CP_SIZE": "1",
     }
+    if profile == "27b-external-critic-32gpu":
+        exact.update({name: "128" for name in (
+            "ROLLOUT_NUM_PROCESS", "AIEVOBOX_POOL_SIZE", "AIEVOBOX_MAX_WORKERS",
+        )})
+    if profile == "27b-external-critic-32gpu":
+        exact.update({
+            "NUM_ROLLOUT": "300",
+            "SAVE_INTERVAL": "60",
+            "PATCHEVAL_SANDBOX_STARTUP_CONCURRENCY": "3",
+        })
     exact.update(
         {
             "9b": {
@@ -153,6 +164,18 @@ def check_recipe(
                 "CRITIC_NUM_NODES": "2",
                 "PPO_SCHEDULE_TOTAL_GPUS": "64",
                 "PPO_GPU_NODE_COUNT": "8",
+            },
+            "27b-external-critic-32gpu": {
+                "ACTOR_NUM_NODES": "1",
+                "ROLLOUT_NUM_GPUS": "16",
+                "ROLLOUT_NUM_GPUS_PER_ENGINE": "2",
+                "TP_SIZE": "4",
+                "PP_SIZE": "2",
+                "CRITIC_NUM_NODES": "1",
+                "PPO_SCHEDULE_TOTAL_GPUS": "32",
+                "PPO_GPU_NODE_COUNT": "4",
+                "PPO_USE_MEGATRON_ROLE_CONFIG": "true",
+                "OPTIMIZER_CPU_OFFLOAD": "true",
             },
         }[profile]
     )
@@ -200,7 +223,7 @@ def check_recipe(
             fail("base actor and critic must load the same TP=8 checkpoint for this run")
         if not env.get("MODEL_SCRIPT", "").endswith("qwen3.5-27B-qg8.sh"):
             fail("27B TP=8 training must use the qgroups=8 model definition")
-    elif profile == "27b-base-64gpu":
+    elif profile in {"27b-base-64gpu", "27b-external-critic-32gpu"}:
         actor_checkpoint = Path(env.get("LOAD_DIR", ""))
         tracker = actor_checkpoint / "latest_checkpointed_iteration.txt"
         if not tracker.is_file():
@@ -216,10 +239,72 @@ def check_recipe(
             fail(f"invalid actor checkpoint tracker value: {tracker_value!r}")
         if not (iteration_dir / ".metadata").is_file():
             fail(f"base actor checkpoint metadata is missing: {iteration_dir}")
-        if env.get("PPO_CRITIC_LOAD_DIR") != str(actor_checkpoint):
+        if profile == "27b-base-64gpu" and env.get("PPO_CRITIC_LOAD_DIR") != str(actor_checkpoint):
             fail("base actor and critic must load the same checkpoint for this run")
         if not env.get("MODEL_SCRIPT", "").endswith("qwen3.5-27B.sh"):
             fail("27B base training must use the standard 27B model definition")
+
+    if profile == "27b-external-critic-32gpu" and not defer_external_critic_conversion:
+        critic_checkpoint = Path(env.get("PPO_CRITIC_LOAD_DIR", ""))
+        if critic_checkpoint == Path(env.get("LOAD_DIR", "")):
+            fail("external-critic recipe must not fall back to the base actor checkpoint")
+        manifest_path = critic_checkpoint / "model_conversion.json"
+        if not manifest_path.is_file():
+            fail(
+                f"external critic needs a QG=4 parameter-name conversion: {manifest_path}; "
+                "run bash rl/examples/patcheval/prepare_qwen38_27b_external_critic.sh "
+                "in a PyTorch environment with sufficient CPU RAM before submitting"
+            )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for name, expected in {
+            "model_role": "critic",
+            "source_query_groups": 4,
+            "target_query_groups": 4,
+            "optimizer_and_rng_dropped": True,
+            "output_layer_shape": [1, 5120],
+            "embedding_shape": [248832, 5120],
+            "format_version": 2,
+        }.items():
+            if manifest.get(name) != expected:
+                fail(f"external critic manifest {name} must be {expected!r}")
+        validation = manifest.get("validation", {})
+        if (validation.get("backend") != "megatron-native"
+                or validation.get("all_tensors_equal") is not True
+                or validation.get("extra_state_count", 0) <= 0):
+            fail("external critic must pass native Megatron tensor/extra-state round-trip validation")
+        tracker = critic_checkpoint / "latest_checkpointed_iteration.txt"
+        if not tracker.is_file():
+            fail(f"external critic checkpoint tracker is missing: {tracker}")
+        value = tracker.read_text(encoding="utf-8").strip()
+        try:
+            iteration_dir = critic_checkpoint / ("release" if value == "release" else f"iter_{int(value):07d}")
+        except ValueError:
+            fail(f"invalid critic checkpoint tracker value: {value!r}")
+        if not (iteration_dir / ".metadata").is_file() or not any(iteration_dir.glob("*.distcp")):
+            fail(f"external critic checkpoint is incomplete: {iteration_dir}")
+
+        # The same role template is merged by the submitter and run_phase.sh.
+        # Check it here so a lost template cannot discard the trained head's
+        # embedding size or accidentally resume the old optimizer/iteration.
+        import yaml
+
+        template_path = Path(env.get("PPO_MEGATRON_ROLE_TEMPLATE", ""))
+        if not template_path.is_file():
+            fail(f"external critic role template is missing: {template_path}")
+        template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
+        entries = template.get("megatron", []) if isinstance(template, dict) else []
+        critics = [item for item in entries if isinstance(item, dict) and item.get("role") == "critic"]
+        if len(critics) != 1:
+            fail("external critic role template must contain exactly one critic entry")
+        overrides = critics[0].get("overrides", {})
+        for name, expected in {
+            "padded_vocab_size": 248832,
+            "finetune": True,
+            "no_load_optim": True,
+            "no_load_rng": True,
+        }.items():
+            if overrides.get(name) != expected:
+                fail(f"external critic role override {name} must be {expected!r}")
 
     parsed = urlsplit(gateway_base_url)
     if (
@@ -246,6 +331,7 @@ def check_recipe(
     start_text = (GENERATED / "patcheval_start.sandbox.yaml").read_text(encoding="utf-8")
     for required in (
         "sandbox_runner.py",
+        "SAFACTORY_PATCHEVAL_EXECUTION_BACKEND: patcheval_direct",
         "pi_runner.py",
         AFS_PI_ARCHIVE,
         AFS_IMAGE_CACHE,
@@ -407,8 +493,12 @@ async def main() -> None:
     parser.add_argument("--secrets-file", type=Path, default=DEFAULT_SECRETS)
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE)
     parser.add_argument(
+        "--defer-external-critic-conversion", action="store_true",
+        help="Allow the external critic checkpoint to be converted after the RJob starts",
+    )
+    parser.add_argument(
         "--profile",
-        choices=["9b", "27b-tp8", "27b-tp8-64gpu", "27b-base-64gpu"],
+        choices=["9b", "27b-tp8", "27b-tp8-64gpu", "27b-base-64gpu", "27b-external-critic-32gpu"],
         default="9b",
     )
     args = parser.parse_args()
@@ -418,7 +508,10 @@ async def main() -> None:
     if not args.env_file.is_file():
         fail(f"recipe file is missing: {args.env_file}")
     recipe_env = load_recipe_environment(args.secrets_file, args.env_file)
-    check_recipe(recipe_env, args.gateway_base_url, args.expected_gateway_upstream, args.profile)
+    check_recipe(
+        recipe_env, args.gateway_base_url, args.expected_gateway_upstream, args.profile,
+        defer_external_critic_conversion=args.defer_external_critic_conversion,
+    )
     await check_afs(
         images,
         expected_pi_sha256(),

@@ -13,6 +13,7 @@ import uuid
 import numpy as np
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 from urllib.request import Request as URLRequest, urlopen
@@ -106,6 +107,98 @@ buffer_lock = asyncio.Lock()
 
 # Group size (set by /start_rollout)
 group_size: int = 1
+# Synchronous validation temporarily overrides the normal training batch
+# settings.  They are reset whenever the next training producer starts.
+active_batch_size: Optional[int] = None
+active_evaluation: bool = False
+producer_ready: bool = False
+producer_starting: bool = False
+producer_start_error: Optional[str] = None
+producer_start_event = threading.Event()
+producer_cancel_event = threading.Event()
+producer_lifecycle_lock = threading.Lock()
+active_rollout_id: Optional[int] = None
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _dual_policy_enabled() -> bool:
+    return _env_flag("SAFACTORY_DUAL_POLICY_PPO")
+
+
+def _consumer_only() -> bool:
+    return _env_flag("SAFACTORY_BUFFER_CONSUMER_ONLY")
+
+
+def _dual_job_session() -> str:
+    value = str(os.environ.get("AIEVOBOX_JOB_SESSION") or "").strip()
+    if _dual_policy_enabled() and not value:
+        raise RuntimeError("AIEVOBOX_JOB_SESSION is required for dual-policy PPO")
+    return value
+
+
+def _dual_marker(rollout_id: int, policy_id: str, state: str) -> Path:
+    root = str(os.environ.get("SAFACTORY_DUAL_POLICY_COORD_ROOT") or "").strip()
+    if not root:
+        raise RuntimeError("SAFACTORY_DUAL_POLICY_COORD_ROOT is required")
+    if rollout_id < 0 or not policy_id or state not in {"ready", "sealed"}:
+        raise RuntimeError("invalid dual-policy barrier marker")
+    return Path(root) / f"rollout-{rollout_id}" / f"{policy_id}.{state}"
+
+
+def _publish_dual_marker(rollout_id: int, state: str) -> None:
+    policy_id = str(os.environ.get("SAFACTORY_POLICY_ID") or "").strip()
+    marker = _dual_marker(rollout_id, policy_id, state)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    temporary = marker.with_name(f".{marker.name}.{os.getpid()}.tmp")
+    temporary.write_text(_dual_job_session() + "\n", encoding="utf-8")
+    os.replace(temporary, marker)
+
+
+def _wait_dual_marker(rollout_id: int, policy_id: str, state: str) -> None:
+    marker = _dual_marker(rollout_id, policy_id, state)
+    timeout_s = float(os.environ.get("SAFACTORY_DUAL_POLICY_BARRIER_TIMEOUT_S") or 1800)
+    deadline = time.monotonic() + timeout_s
+    expected = _dual_job_session()
+    while time.monotonic() < deadline:
+        try:
+            if marker.read_text(encoding="utf-8").strip() == expected:
+                return
+        except OSError:
+            pass
+        time.sleep(1)
+    raise TimeoutError(
+        f"dual-policy barrier timed out: rollout={rollout_id} "
+        f"policy={policy_id} state={state}"
+    )
+
+
+def _wait_dual_peer_proxy() -> None:
+    peer_base = str(os.environ.get("RL_OPPONENT_BASE_URL") or "").strip()
+    parsed = urlsplit(peer_base)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise RuntimeError("dual-policy peer proxy URL is invalid")
+    health_url = f"{parsed.scheme}://{parsed.netloc}/health"
+    timeout_s = float(os.environ.get("SAFACTORY_DUAL_POLICY_BARRIER_TIMEOUT_S") or 1800)
+    deadline = time.monotonic() + timeout_s
+    last_error = "not ready"
+    while time.monotonic() < deadline:
+        try:
+            with urlopen(health_url, timeout=5) as response:
+                if response.status == 200:
+                    return
+                last_error = f"HTTP {response.status}"
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+        time.sleep(1)
+    raise TimeoutError(
+        f"dual-policy peer proxy did not become healthy at {health_url}: {last_error}"
+    )
 
 
 @app.middleware("http")
@@ -236,6 +329,18 @@ def launcher_runtime_args(mode: str) -> List[str]:
     max_workers = str(get_env("AIEVOBOX_MAX_WORKERS") or "").strip()
     if max_workers:
         args.extend(["--max-workers", max_workers])
+    episode_start_wave_size = str(
+        get_env("AIEVOBOX_EPISODE_START_WAVE_SIZE") or ""
+    ).strip()
+    if episode_start_wave_size:
+        args.extend(["--episode-start-wave-size", episode_start_wave_size])
+    episode_start_wave_interval_s = str(
+        get_env("AIEVOBOX_EPISODE_START_WAVE_INTERVAL_S") or ""
+    ).strip()
+    if episode_start_wave_interval_s:
+        args.extend(
+            ["--episode-start-wave-interval-s", episode_start_wave_interval_s]
+        )
     return args
 
 
@@ -307,6 +412,15 @@ def _build_item_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
     session_id = row.get("session_id", "")
     env_id = row.get("env_id") or session_id
     group_id = row.get("group_id", "")
+    llm_model = str(row.get("llm_model") or "")
+    expected_model = str(
+        os.environ.get("SAFACTORY_POLICY_MODEL") or os.environ.get("RL_MODEL") or ""
+    ).strip()
+    if expected_model and llm_model != expected_model:
+        raise ValueError(
+            f"trajectory policy mismatch: row={llm_model!r}, expected={expected_model!r}"
+        )
+    policy_id = str(os.environ.get("SAFACTORY_POLICY_ID") or "default").strip()
 
     # 从 env_state / meta_json 中解析 weight_version
     weight_version = 0
@@ -355,6 +469,8 @@ def _build_item_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
         "group_id": group_id,
         "weight_version": weight_version,
         "truncated": truncated,
+        "policy_id": policy_id,
+        "llm_model": llm_model,
     }
 
     return {
@@ -372,7 +488,16 @@ async def fetch_new_items_from_db(limit: Optional[int] = None) -> List[Dict[str,
         return []
 
     try:
-        rows = await progress.terminal_rows(data_manager, page_size=limit or 500)
+        policy_model = str(
+            os.environ.get("SAFACTORY_POLICY_MODEL")
+            or os.environ.get("RL_MODEL")
+            or ""
+        ).strip()
+        rows = await progress.terminal_rows(
+            data_manager,
+            page_size=limit or 500,
+            llm_model=policy_model or None,
+        )
     except Exception as e:
         logger.error(f"fetch finished env rows error: {e}")
         return []
@@ -393,6 +518,12 @@ async def fetch_new_items_from_db(limit: Optional[int] = None) -> List[Dict[str,
 async def get_rollout_data(request: Request):
     global inflight_batch, inflight_group_ids
     async with buffer_lock:
+        if not producer_ready:
+            return BufferResponse(
+                success=False,
+                message="Rollout producer is still initializing",
+                data={"data": [], "meta_info": {}},
+            )
         if inflight_batch is not None:
             return inflight_batch
         return await _create_rollout_batch()
@@ -400,7 +531,7 @@ async def get_rollout_data(request: Request):
 
 async def _create_rollout_batch() -> BufferResponse:
     global inflight_batch, inflight_group_ids
-    global_batch = int(get_env("RL_GLOBAL_BATCH_SIZE") or 0)
+    global_batch = active_batch_size or int(get_env("RL_GLOBAL_BATCH_SIZE") or 0)
     if global_batch > 0 and group_size > 0 and global_batch % group_size:
         raise ValueError("RL_GLOBAL_BATCH_SIZE must be divisible by group_size")
     new_items = await fetch_new_items_from_db(limit=None)
@@ -410,7 +541,7 @@ async def _create_rollout_batch() -> BufferResponse:
         # Slime owns reward/version filtering and accumulates trainable groups.
         # Return every complete group found by this scan instead of waiting for
         # an entire global batch, which can over-collect after filtering.
-        stream_ready_groups=True,
+        stream_ready_groups=not active_evaluation,
     ) if global_batch > 0 and group_size > 0 else ([], [])
 
     # Log durable acknowledgement status.
@@ -524,23 +655,39 @@ def start_aievobox_process(data: dict):
     global \
         aievobox_process, \
         group_size, \
-        data_manager
+        data_manager, \
+        active_batch_size, \
+        active_evaluation, \
+        producer_ready, \
+        active_rollout_id
 
-    # Set group size (num_repeat_per_sample)
-    group_size = int(data.get("num_repeat_per_sample", 16))
+    active_evaluation = bool(data.get("evaluation", False))
+    # Set group size (num_repeat_per_sample).  Validation is deliberately
+    # one trajectory per task so its rows cannot be mistaken for PPO groups.
+    group_size = int(data.get("group_size") or data.get("num_repeat_per_sample", 16))
+    active_batch_size = int(data.get("batch_size") or 0) or None
+    active_rollout_id = int(data.get("rollout_id", -1))
+    if _dual_policy_enabled() and active_rollout_id < 0:
+        raise RuntimeError("dual-policy rollout requires a non-negative rollout_id")
 
     restart_training = data.get("restart_training", False)
 
     # Database path
     storage_type = os.environ.get("STORAGE_TYPE", "sqlite")
-    db_url = os.environ.get("AIEVOBOX_DB_URL", f"sqlite:///{AIEVOBOX_ROOT}/rl/rl.db")
+    default_db_url = os.environ.get("AIEVOBOX_DB_URL", f"sqlite:///{AIEVOBOX_ROOT}/rl/rl.db")
+    db_url = str(data.get("db_url") or default_db_url)
     state_path = checkpoint_path(LOG_DIR, db_url)
     saved_session = None
     if state_path.exists():
         saved = json.loads(state_path.read_text(encoding="utf-8"))
         if saved.get("db_url") == db_url and saved.get("db_identity") == database_identity(db_url):
             saved_session = saved.get("job_session")
-    job_session = str(data.get("job_session") or saved_session or uuid.uuid4().hex)
+    job_session = str(
+        data.get("job_session")
+        or _dual_job_session()
+        or saved_session
+        or uuid.uuid4().hex
+    )
     gateway_base_url = _required_gateway_base_url()
 
     # Run async init in a new event loop (since we're in a thread)
@@ -557,19 +704,53 @@ def start_aievobox_process(data: dict):
         )
     finally:
         loop.close()
+    if producer_cancel_event.is_set():
+        raise RuntimeError("producer startup cancelled before launcher creation")
+
+    if _dual_policy_enabled():
+        _publish_dual_marker(active_rollout_id, "ready")
+        peer_policy = str(os.environ.get("SAFACTORY_DUAL_POLICY_PEER_ID") or "").strip()
+        if not peer_policy:
+            raise RuntimeError("SAFACTORY_DUAL_POLICY_PEER_ID is required")
+        _wait_dual_marker(active_rollout_id, peer_policy, "ready")
+        _wait_dual_peer_proxy()
 
     # Build launcher.py command line arguments
     aievobox_root = os.environ.get("AIEVOBOX_ROOT", "/root/AIEvoBox")
 
     # Bring up the gateway before the launcher: it must front the llm_proxy and
     # the launcher validates gateway /readyz at startup. Idempotent across rollouts.
-    gateway_autostart.ensure_started(aievobox_root=aievobox_root, config_dir=LOG_DIR)
+    if active_evaluation and not gateway_autostart.autostart_enabled():
+        raise RuntimeError(
+            "synchronous validation requires AIEVOBOX_GATEWAY_AUTOSTART=1 "
+            "so gateway and launcher can switch to the isolated validation DB"
+        )
+    # The gateway's telemetry DB must be exactly the launcher DB.  This is
+    # especially important for synchronous validation, which switches to an
+    # isolated SQLite file between training rounds.
+    gateway_autostart.ensure_started(
+        aievobox_root=aievobox_root, config_dir=LOG_DIR, db_url=db_url
+    )
     wait_for_public_gateway(gateway_base_url)
+    if producer_cancel_event.is_set():
+        raise RuntimeError("producer startup cancelled after gateway creation")
 
     launcher_script = os.path.join(aievobox_root, "launcher.py")
     agent_root = get_env("AIEVOBOX_AGENT_ROOT") or "env"
-    agent_config = os.environ.get("AIEVOBOX_AGENT_CONFIG")
-    agent_start_config = os.environ.get("AIEVOBOX_AGENT_START_CONFIG")
+    if active_evaluation:
+        agent_config = (
+            data.get("agent_config")
+            or os.environ.get("AIEVOBOX_EVAL_AGENT_CONFIG")
+            or os.environ.get("PPO_VALIDATION_CONFIG")
+        )
+        agent_start_config = (
+            data.get("agent_start_config")
+            or os.environ.get("AIEVOBOX_EVAL_AGENT_START_CONFIG")
+            or os.environ.get("AIEVOBOX_AGENT_START_CONFIG")
+        )
+    else:
+        agent_config = os.environ.get("AIEVOBOX_AGENT_CONFIG")
+        agent_start_config = os.environ.get("AIEVOBOX_AGENT_START_CONFIG")
     # v2 docker/rjob runs need the container startup definition (env_types). When
     # not set explicitly, derive it from the agent config path:
     # env/<name>/<name>_config.yaml -> env/<name>/<name>_start.yaml.
@@ -578,11 +759,19 @@ def start_aievobox_process(data: dict):
         if derived != agent_config and os.path.exists(derived):
             agent_start_config = derived
     mode = get_env("AIEVOBOX_MODE") or "docker"
-    max_steps = int(get_env("AIEVOBOX_MAX_STEPS") or 10)
+    max_steps = int(
+        data.get("max_steps")
+        or (get_env("AIEVOBOX_EVAL_MAX_STEPS") if active_evaluation else get_env("AIEVOBOX_MAX_STEPS"))
+        or 10
+    )
     llm_model = get_env("RL_MODEL") or "default"
     llm_temperature = float(get_env("LLM_TEMPERATURE") or 1.0)
-    pool_size = int(get_env("AIEVOBOX_POOL_SIZE") or 16)
-    rl_epoch = int(get_env("RL_EPOCH") or 1)
+    pool_size = int(
+        data.get("pool_size")
+        or (get_env("AIEVOBOX_EVAL_POOL_SIZE") if active_evaluation else get_env("AIEVOBOX_POOL_SIZE"))
+        or 16
+    )
+    rl_epoch = 1 if active_evaluation else int(get_env("RL_EPOCH") or 1)
     docker_image_archive_dir = str(
         get_env("AIEVOBOX_DOCKER_IMAGE_ARCHIVE_DIR") or ""
     ).strip()
@@ -675,6 +864,12 @@ def start_aievobox_process(data: dict):
         str(gateway_close_timeout_s),
     ]
 
+    process_env = os.environ.copy()
+    if active_evaluation:
+        # One trajectory for each fixed task.  Training oversampling must not
+        # alter the validation denominator or schedule duplicate tasks.
+        process_env["RL_OVERSAMPLE"] = "0"
+
     cmd.extend(launcher_skip_group_args(skip_group_ids))
 
     logger.info(f"Starting launcher.py: {' '.join(cmd)}")
@@ -687,13 +882,17 @@ def start_aievobox_process(data: dict):
     logger.info(f"Gateway base URL: {gateway_base_url}")
 
     try:
+        if producer_cancel_event.is_set():
+            raise RuntimeError("producer startup cancelled before launcher spawn")
         aievobox_process = subprocess.Popen(
             cmd,
             cwd=aievobox_root,
+            env=process_env,
             stdout=None,  # Inherit stdout
             stderr=None,  # Inherit stderr
         )
         logger.info(f"launcher.py started with PID: {aievobox_process.pid}")
+        producer_ready = True
 
         # Record the RL capacity / GPU-ratio config once per rollout start so
         # the timing log is self-describing for offline capacity analysis.
@@ -726,28 +925,105 @@ def start_aievobox_process(data: dict):
         raise
 
 
+def _start_aievobox_thread(data: dict) -> None:
+    """Thread wrapper that makes startup failures observable to /start_rollout."""
+    global producer_starting, producer_start_error, producer_ready
+    try:
+        start_aievobox_process(data)
+    except Exception as exc:
+        producer_start_error = repr(exc)
+        producer_ready = False
+        logger.exception("AIEvoBox producer startup failed")
+    finally:
+        producer_starting = False
+        producer_start_event.set()
+
+
+async def _start_consumer_only(payload: dict) -> dict:
+    """Attach a second policy buffer to the producer policy's shared DB."""
+    global group_size, active_batch_size, active_evaluation
+    global producer_ready, active_rollout_id
+
+    active_evaluation = bool(payload.get("evaluation", False))
+    if active_evaluation:
+        raise RuntimeError("dual-policy consumer does not run standalone evaluation")
+    group_size = int(
+        payload.get("group_size") or payload.get("num_repeat_per_sample", 1)
+    )
+    active_batch_size = int(payload.get("batch_size") or 0) or None
+    active_rollout_id = int(payload.get("rollout_id", -1))
+    if active_rollout_id < 0:
+        raise RuntimeError("dual-policy consumer requires a non-negative rollout_id")
+    db_url = str(
+        payload.get("db_url")
+        or os.environ.get("AIEVOBOX_DB_URL")
+        or f"sqlite:///{AIEVOBOX_ROOT}/rl/rl.db"
+    )
+    await init_data_manager(
+        job_session=str(payload.get("job_session") or _dual_job_session()),
+        storage_type=os.environ.get("STORAGE_TYPE", "sqlite"),
+        db_url=db_url,
+        restart_training=bool(payload.get("restart_training", False)),
+    )
+    _publish_dual_marker(active_rollout_id, "ready")
+    producer_ready = True
+    return {
+        "message": "Dual-policy consumer attached",
+        "ready": True,
+        "rollout_id": active_rollout_id,
+    }
+
+
 @app.post("/start_rollout")
 async def start_rollout(request: Request):
-    global aievobox_process
+    global aievobox_process, producer_ready, producer_starting, producer_start_error
 
     payload = await request.json()
 
-    # Check if AIEvoBox is already running
-    if aievobox_process is not None and aievobox_process.poll() is None:
-        return {"message": "AIEvoBox is already running", "pid": aievobox_process.pid}
+    if _consumer_only():
+        if not _dual_policy_enabled():
+            raise HTTPException(
+                status_code=500,
+                detail="consumer-only buffer requires SAFACTORY_DUAL_POLICY_PPO=1",
+            )
+        try:
+            return await _start_consumer_only(payload)
+        except Exception as exc:
+            producer_ready = False
+            logger.exception("Dual-policy consumer startup failed")
+            raise HTTPException(status_code=500, detail=repr(exc)) from exc
 
     try:
         _required_gateway_base_url()
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    # Start AIEvoBox in a background thread
-    thread = threading.Thread(
-        target=start_aievobox_process, args=(payload,), daemon=True
-    )
-    thread.start()
+    # Serialize lifecycle transitions.  A background startup that has not yet
+    # spawned launcher.py must not be mistaken for an idle server.
+    with producer_lifecycle_lock:
+        if aievobox_process is not None and aievobox_process.poll() is None:
+            return {"message": "AIEvoBox is already running", "pid": aievobox_process.pid}
+        if producer_starting:
+            raise HTTPException(status_code=409, detail="AIEvoBox startup already in progress")
+        producer_starting = True
+        producer_start_error = None
+        producer_start_event.clear()
+        producer_cancel_event.clear()
 
-    return {"message": "Rollout started"}
+    # Block readers until the background thread has switched DataManager and
+    # progress state to this producer's database.
+    producer_ready = False
+    # Start AIEvoBox in a background thread
+    thread = threading.Thread(target=_start_aievobox_thread, args=(payload,), daemon=True)
+    thread.start()
+    timeout_s = max(1.0, float(os.environ.get("AIEVOBOX_START_ROLLOUT_TIMEOUT_S", "120")))
+    ready = await asyncio.to_thread(producer_start_event.wait, timeout_s)
+    if not ready:
+        producer_cancel_event.set()
+        raise HTTPException(status_code=504, detail="AIEvoBox startup timed out")
+    if producer_start_error:
+        raise HTTPException(status_code=500, detail=producer_start_error)
+    return {"message": "Rollout started", "ready": producer_ready}
 
 
 @app.post("/stop_rollout")
@@ -759,7 +1035,34 @@ async def stop_rollout():
     workers and delete their remote RJobs before the process exits. SIGKILL is
     reserved for a bounded-time fallback when graceful shutdown gets stuck.
     """
-    global aievobox_process
+    global aievobox_process, producer_ready, producer_starting, active_rollout_id
+
+    if _consumer_only():
+        if active_rollout_id is None:
+            raise HTTPException(
+                status_code=409, detail="dual-policy consumer has no active rollout"
+            )
+        _publish_dual_marker(active_rollout_id, "sealed")
+        producer_ready = False
+        return {
+            "message": "Dual-policy consumer batch sealed",
+            "rollout_id": active_rollout_id,
+            "graceful": True,
+        }
+
+    if _dual_policy_enabled() and active_rollout_id is not None:
+        _publish_dual_marker(active_rollout_id, "sealed")
+        peer_policy = str(os.environ.get("SAFACTORY_DUAL_POLICY_PEER_ID") or "").strip()
+        await asyncio.to_thread(
+            _wait_dual_marker, active_rollout_id, peer_policy, "sealed"
+        )
+    producer_ready = False
+    producer_cancel_event.set()
+
+    if producer_starting:
+        timeout_s = max(1.0, float(os.environ.get("AIEVOBOX_START_ROLLOUT_TIMEOUT_S", "120")))
+        await asyncio.to_thread(producer_start_event.wait, timeout_s)
+        producer_starting = False
 
     if aievobox_process is None or aievobox_process.poll() is not None:
         logger.info("[stop_rollout] AIEvoBox not running, nothing to stop")
@@ -825,8 +1128,11 @@ async def health_check():
     )
     return {
         "status": "healthy",
-        "aievobox_running": aievobox_process is not None
-        and aievobox_process.poll() is None,
+        "aievobox_running": (
+            producer_ready
+            if _consumer_only()
+            else aievobox_process is not None and aievobox_process.poll() is None
+        ),
         "data_manager_initialized": data_manager is not None,
         "activity_marker": activity.marker,
         "last_activity_at": activity.last_activity_at,

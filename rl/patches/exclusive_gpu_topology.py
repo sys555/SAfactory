@@ -17,7 +17,90 @@ import os
 logger = logging.getLogger(__name__)
 
 _original_create_placement_group = None
+_original_create_placement_groups = None
+_original_slime_validate_args = None
 _placements: list[tuple[str, set[str]]] = []
+_original_rollout_manager_actor_class = None
+
+
+def _pin_rollout_manager_to_configured_node() -> None:
+    """Keep sessionful llm_proxy ports on the stable Gateway/Buffer host."""
+    global _original_rollout_manager_actor_class
+
+    node_ip = str(os.environ.get("PPO_ROLLOUT_MANAGER_NODE_IP") or "").strip()
+    if not node_ip or _original_rollout_manager_actor_class is not None:
+        return
+
+    import slime.ray.rollout as rollout_module
+
+    original = rollout_module.RolloutManager
+    _original_rollout_manager_actor_class = original
+
+    class PinnedRolloutManager:
+        @staticmethod
+        def options(**options):
+            import ray
+            from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+            matches = [
+                node
+                for node in ray.nodes()
+                if node.get("Alive", False)
+                and node.get("NodeManagerAddress") == node_ip
+            ]
+            if len(matches) != 1:
+                raise RuntimeError(
+                    "PPO_ROLLOUT_MANAGER_NODE_IP must identify exactly one alive "
+                    f"Ray node: ip={node_ip!r} matches={len(matches)}"
+                )
+            if options.get("scheduling_strategy") is not None:
+                raise RuntimeError(
+                    "RolloutManager already has a scheduling strategy; refusing "
+                    "to replace it with PPO head-node affinity"
+                )
+            options["scheduling_strategy"] = NodeAffinitySchedulingStrategy(
+                node_id=matches[0]["NodeID"], soft=False
+            )
+            logger.info("Pinning RolloutManager to node %s", node_ip)
+            return original.options(**options)
+
+    rollout_module.RolloutManager = PinnedRolloutManager
+
+
+def _expected_placements() -> list[tuple[str, int]]:
+    configured = str(os.environ.get("PPO_PLACEMENT_ROLES") or "").strip()
+    if configured:
+        result: list[tuple[str, int]] = []
+        for item in configured.split(","):
+            role, separator, count = item.strip().partition(":")
+            if not separator or not role or not count.isdigit() or int(count) <= 0:
+                raise RuntimeError(
+                    "PPO_PLACEMENT_ROLES must be comma-separated role:gpu-count entries"
+                )
+            result.append((role, int(count)))
+        if len({role for role, _count in result}) != len(result):
+            raise RuntimeError("PPO_PLACEMENT_ROLES contains duplicate roles")
+        return result
+
+    actor_gpus = _required_int("ACTOR_NUM_NODES") * _required_int(
+        "ACTOR_NUM_GPUS_PER_NODE"
+    )
+    critic_gpus = _required_int("CRITIC_NUM_NODES") * _required_int(
+        "CRITIC_NUM_GPUS_PER_NODE"
+    )
+    rollout_gpus = _required_int("PPO_PHYSICAL_ROLLOUT_GPUS")
+    expected_train_gpus = _required_int("PPO_PHYSICAL_TRAIN_GPUS")
+    if actor_gpus + critic_gpus != expected_train_gpus:
+        raise RuntimeError(
+            "actor+critic placement GPUs do not match physical training GPUs: "
+            f"actor={actor_gpus}, critic={critic_gpus}, "
+            f"physical_train={expected_train_gpus}"
+        )
+    return [
+        ("training-actor", actor_gpus),
+        ("training-critic", critic_gpus),
+        ("rollout", rollout_gpus),
+    ]
 
 
 def _required_int(name: str) -> int:
@@ -67,25 +150,11 @@ def _patched_create_placement_group(num_gpus):
     import ray
 
     gpus_per_node = _required_int("PPO_GPUS_PER_NODE")
-    actor_gpus = _required_int("ACTOR_NUM_NODES") * _required_int("ACTOR_NUM_GPUS_PER_NODE")
-    critic_gpus = _required_int("CRITIC_NUM_NODES") * _required_int("CRITIC_NUM_GPUS_PER_NODE")
-    rollout_gpus = _required_int("PPO_PHYSICAL_ROLLOUT_GPUS")
-    expected_train_gpus = _required_int("PPO_PHYSICAL_TRAIN_GPUS")
-    if actor_gpus + critic_gpus != expected_train_gpus:
-        raise RuntimeError(
-            "actor+critic placement GPUs do not match physical training GPUs: "
-            f"actor={actor_gpus}, critic={critic_gpus}, "
-            f"physical_train={expected_train_gpus}"
-        )
-    expected = [
-        ("training-actor", actor_gpus),
-        ("training-critic", critic_gpus),
-        ("rollout", rollout_gpus),
-    ]
+    expected = _expected_placements()
     call_index = len(_placements)
     if call_index >= len(expected):
         raise RuntimeError(
-            "exclusive_gpu_topology expected exactly three placement groups "
+            f"exclusive_gpu_topology expected exactly {len(expected)} placement groups "
             f"but Slime requested an additional {num_gpus}-GPU group"
         )
 
@@ -126,7 +195,10 @@ def _patched_create_placement_group(num_gpus):
     _placements.append((role, role_nodes))
     logger.info("Exclusive GPU topology: %s nodes=%s", role, sorted(role_nodes))
 
-    if len(_placements) == len(expected):
+    require_cluster_coverage = str(
+        os.environ.get("PPO_TOPOLOGY_REQUIRE_CLUSTER_COVERAGE") or "true"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    if len(_placements) == len(expected) and require_cluster_coverage:
         expected_node_count = _required_int("PPO_GPU_NODE_COUNT")
         assigned_nodes = set().union(*(nodes for _role, nodes in _placements))
         cluster_nodes = _gpu_node_ips(ray)
@@ -149,12 +221,67 @@ def _patched_create_placement_group(num_gpus):
     return result
 
 
+def _patched_create_placement_groups(args):
+    """Keep PPO critic placement separate across Slime API versions.
+
+    Some Slime versions return the actor placement for the critic, creating
+    only actor and rollout groups. Enforcing counts on individual calls alone
+    cannot detect that when critic and rollout both request eight GPUs.
+    """
+    if str(os.environ.get("PPO_PLACEMENT_ROLES") or "").strip():
+        return _original_create_placement_groups(args)
+    if not args.use_critic or any(
+        getattr(args, name, False)
+        for name in ("colocate", "rollout_external", "debug_train_only", "debug_rollout_only")
+    ):
+        raise RuntimeError("Exclusive PPO topology requires separate actor, critic and rollout nodes")
+    requested = [
+        ("actor", args.actor_num_nodes * args.actor_num_gpus_per_node),
+        ("critic", args.critic_num_nodes * args.critic_num_gpus_per_node),
+        ("rollout", args.rollout_num_gpus),
+    ]
+    if [count for _role, count in requested] != [count for _role, count in _expected_placements()]:
+        raise RuntimeError(
+            f"Slime GPU arguments {requested} do not match the exclusive PPO role configuration "
+            f"{_expected_placements()}"
+        )
+    placements = {}
+    try:
+        for role, count in requested:
+            placements[role] = _patched_create_placement_group(count)
+    except BaseException:
+        from ray.util.placement_group import remove_placement_group
+
+        for pg, _indices, _ids in placements.values():
+            remove_placement_group(pg)
+        raise
+    return placements
+
+
+def _patched_slime_validate_args(args, *positional, **kwargs):
+    result = _original_slime_validate_args(args, *positional, **kwargs)
+    validated = result[0]
+    if validated.use_critic and not str(os.environ.get("PPO_PLACEMENT_ROLES") or "").strip():
+        # Newer Slime unconditionally resets critic topology to the actor's
+        # topology during validation, ignoring the explicit critic CLI flags.
+        validated.critic_num_nodes = _required_int("CRITIC_NUM_NODES")
+        validated.critic_num_gpus_per_node = _required_int("CRITIC_NUM_GPUS_PER_NODE")
+    return result
+
+
 def apply_patch() -> None:
-    global _original_create_placement_group
+    global _original_create_placement_group, _original_create_placement_groups
+    global _original_slime_validate_args
     from slime.ray import placement_group as slime_pg_module
+    from slime.utils import arguments as slime_args_module
 
     _original_create_placement_group = slime_pg_module._create_placement_group
+    _original_create_placement_groups = slime_pg_module.create_placement_groups
     slime_pg_module._create_placement_group = _patched_create_placement_group
+    slime_pg_module.create_placement_groups = _patched_create_placement_groups
+    _original_slime_validate_args = slime_args_module.slime_validate_args
+    slime_args_module.slime_validate_args = _patched_slime_validate_args
+    _pin_rollout_manager_to_configured_node()
     logger.info("Enabled fail-closed exclusive training/rollout GPU topology")
 
 

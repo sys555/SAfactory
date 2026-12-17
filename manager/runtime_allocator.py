@@ -44,8 +44,7 @@ class DockerLeaseAllocator:
 
     def __init__(self, *, cluster_cfg: Dict[str, Any]) -> None:
         self._cluster_cfg = dict(cluster_cfg or {})
-        docker_cfg = dict(self._cluster_cfg.get("docker", {}) or {})
-        self.startup_concurrency = int(docker_cfg.get("startup_concurrency", 8) or 8)
+        self.startup_concurrency = 8
         self._backend = DockerContainerBackend(cluster_cfg=self._cluster_cfg)
 
     @property

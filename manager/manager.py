@@ -18,6 +18,12 @@ from .types import PoolEntry
 log = logging.getLogger("manager")
 
 
+def derive_sandbox_startup_concurrency(pool_size: int) -> int:
+    """Use a bounded Sandbox startup concurrency independent of pool size."""
+    del pool_size
+    return 8
+
+
 class AgentPoolManager:
     """
     Safactory runtime scheduler facade.
@@ -52,8 +58,12 @@ class AgentPoolManager:
         cluster_cfg: Dict = dict(self.cfg.get("cluster", {}) or {})
         if self._mode == "sandbox":
             cluster_cfg["job_id"] = self._job_id
+            sandbox_cfg = dict(cluster_cfg.get("sandbox", {}) or {})
+            sandbox_cfg.setdefault("startup_concurrency", 8)
+            cluster_cfg["sandbox"] = sandbox_cfg
         self._allocator: RuntimeLeaseAllocator = self._build_allocator(cluster_cfg)
         startup_concurrency = int(getattr(self._allocator, "startup_concurrency", 8) or 8)
+        self._startup_concurrency = startup_concurrency
 
         self._pool = RuntimeAgentPool(
             repo=self._repo,
@@ -94,9 +104,10 @@ class AgentPoolManager:
                 self._initialized = False
                 raise
             log.info(
-                "Safactory %s scheduler started: pool_size=%d job_id=%s",
+                "Safactory %s scheduler started: pool_size=%d startup_concurrency=%d job_id=%s",
                 self._mode,
                 self._pool_size,
+                self._startup_concurrency,
                 self._job_id or "<all>",
             )
 

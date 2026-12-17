@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 import copy
 
@@ -41,7 +42,10 @@ from opd.teacher_log_probs import attach_teacher_log_probs
 
 from timing_log import emit as _timing_emit, now_s as _timing_now
 from rollout_ids import group_ids_from_metadata
-from swe_smith_eval import prepare_fixed_validation_config
+from swe_smith_eval import (
+    prepare_fixed_patcheval_config,
+    prepare_fixed_validation_config,
+)
 from rollout_lifecycle import (
     RolloutProducerWatchdog,
     colocate_enabled,
@@ -145,6 +149,7 @@ async def _restart_rollout_producer(
     data_buffer,
     *,
     reason: str,
+    rollout_id: int,
 ) -> None:
     if reason != "producer_exit":
         try:
@@ -161,7 +166,9 @@ async def _restart_rollout_producer(
             )
 
     metadata = data_buffer.get_metadata()
-    await asyncio.to_thread(start_rollout, api_base_url, args, metadata)
+    await asyncio.to_thread(
+        start_rollout, api_base_url, args, metadata, rollout_id
+    )
     logger.warning("Rollout producer restarted: reason=%s", reason)
 
 
@@ -521,7 +528,7 @@ def _eval_config(name: str, fallback: str = "") -> str:
 
 
 async def _generate_validation_rollout(args, rollout_id: int) -> Any:
-    """Run a blocking, isolated SWE-Smith validation pass.
+    """Run a blocking, isolated validation pass for the configured benchmark.
 
     The training producer is drained first.  Validation uses a separate
     producer database/job session and a separate buffer progress file, so its
@@ -548,7 +555,7 @@ async def _generate_validation_rollout(args, rollout_id: int) -> Any:
             "Synchronous evaluation requires PPO_VALIDATION_CONFIG or "
             "CODING_PPO_VALIDATION_CONFIG"
         )
-    eval_count = _nonnegative_int_env("SAFACTORY_EVAL_NUM_TASKS", 32)
+    eval_count = _nonnegative_int_env("SAFACTORY_EVAL_NUM_TASKS", 222)
     if eval_count <= 0:
         raise ValueError("SAFACTORY_EVAL_NUM_TASKS must be positive")
     run_dir = os.environ.get("AIEVOBOX_RUN_DIR") or os.path.dirname(
@@ -558,12 +565,19 @@ async def _generate_validation_rollout(args, rollout_id: int) -> Any:
         run_dir, "eval-db"
     )
     os.makedirs(eval_db_root, exist_ok=True)
-    validation_config, validation_manifest = prepare_fixed_validation_config(
-        validation_config,
-        eval_db_root,
-        eval_count,
-        dataset_override=os.environ.get("SAFACTORY_EVAL_DATASET"),
-    )
+    eval_kind = str(os.environ.get("SAFACTORY_EVAL_KIND") or "swe_smith").strip().lower()
+    if eval_kind in {"patcheval", "patch_eval"}:
+        validation_config, validation_manifest = prepare_fixed_patcheval_config(
+            validation_config, eval_db_root, eval_count
+        )
+    else:
+        validation_config, validation_manifest = prepare_fixed_validation_config(
+            validation_config,
+            eval_db_root,
+            eval_count,
+            dataset_override=os.environ.get("SAFACTORY_EVAL_DATASET"),
+            exclude_dataset=os.environ.get("SAFACTORY_EVAL_EXCLUDE_DATASET"),
+        )
     validation_start = _eval_config("AIEVOBOX_EVAL_AGENT_START_CONFIG")
     if not validation_start:
         validation_start = str(os.environ.get("AIEVOBOX_AGENT_START_CONFIG") or "").strip()
@@ -760,8 +774,15 @@ async def _generate_validation_rollout(args, rollout_id: int) -> Any:
     except Exception as e:
         logger.warning("Failed to upload validation metrics to WandB: %s", e)
 
+    result_key = (
+        "patcheval_validation"
+        if eval_kind in {"patcheval", "patch_eval"}
+        else "swebench_verified_validation"
+        if eval_kind == "swebench_verified"
+        else "swe_smith_validation"
+    )
     data = {
-        "swe_smith_validation": {
+        result_key: {
             "rewards": rewards,
             "truncated": truncated,
             "samples": eval_samples,
@@ -770,7 +791,7 @@ async def _generate_validation_rollout(args, rollout_id: int) -> Any:
     return RolloutFnEvalOutput(data=data) if RolloutFnEvalOutput is not None else data
 
 
-def start_rollout(api_base_url: str, args, metadata):
+def start_rollout(api_base_url: str, args, metadata, rollout_id: int):
     url = f"{api_base_url}/start_rollout"
     print(f"metadata: {metadata}")
     finished_groups_instance_id_list = group_ids_from_metadata(metadata)
@@ -778,8 +799,24 @@ def start_rollout(api_base_url: str, args, metadata):
         os.environ.get("SLIME_ROLLBUF_RESTART_TRAINING", "True").strip().lower()
         == "true"
     )
+    # Some Slime releases accept --rollout-num-process in the launcher but do
+    # not retain it on the rollout-function args object.  The environment is
+    # the canonical campaign setting and prevents silently falling back to
+    # Slime's legacy default of 100 workers.
+    configured_num_process = str(
+        os.environ.get("ROLLOUT_NUM_PROCESS")
+        or getattr(args, "rollout_num_process", 100)
+    ).strip()
+    try:
+        if int(configured_num_process) <= 0:
+            raise ValueError
+    except ValueError as exc:
+        raise RuntimeError(
+            f"ROLLOUT_NUM_PROCESS must be a positive integer: {configured_num_process!r}"
+        ) from exc
     payload = {
-        "num_process": str(getattr(args, "rollout_num_process", 100)),
+        "rollout_id": int(rollout_id),
+        "num_process": configured_num_process,
         "num_epoch": str(args.num_epoch or 3),
         "remote_engine_url": f"http://{args.sglang_router_ip}:{args.sglang_router_port}",
         "remote_buffer_url": args.rollout_buffer_url,
@@ -1017,6 +1054,7 @@ async def generate_rollout_async(
                     args,
                     data_buffer,
                     reason=action,
+                    rollout_id=rollout_id,
                 )
                 next_health_check_at = time.monotonic() + health_interval_s
                 continue
@@ -1038,6 +1076,24 @@ async def generate_rollout_async(
             # 从 extra_info 中获取 weight_version，记录 fetched metrics
             for record in raw_results:
                 extra_info = record.get("extra_info") or {}
+                expected_policy = str(
+                    os.environ.get("SAFACTORY_POLICY_ID") or ""
+                ).strip()
+                expected_model = str(
+                    os.environ.get("SAFACTORY_POLICY_MODEL")
+                    or os.environ.get("RL_MODEL")
+                    or ""
+                ).strip()
+                if expected_policy and extra_info.get("policy_id") != expected_policy:
+                    raise RuntimeError(
+                        "rollout policy attribution mismatch: "
+                        f"row={extra_info.get('policy_id')!r} expected={expected_policy!r}"
+                    )
+                if expected_model and extra_info.get("llm_model") != expected_model:
+                    raise RuntimeError(
+                        "rollout model attribution mismatch: "
+                        f"row={extra_info.get('llm_model')!r} expected={expected_model!r}"
+                    )
                 record["weight_version"] = extra_info.get("weight_version", 0)
                 completed_at = extra_info.get("timestamp")
                 try:
@@ -1183,6 +1239,27 @@ async def generate_rollout_async(
                                     tokens, response_mask
                                 )
                             )
+                            # Prompt-only trajectories (including those whose
+                            # response was removed by max_length clipping) have
+                            # no terminal token for PPO's reward/GAE computation.
+                            # Reject the whole group and keep collecting until
+                            # the requested trainable batch is full. The fetched
+                            # batch is still acknowledged below, so this invalid
+                            # trajectory is not replayed on every poll.
+                            if response_length == 0:
+                                logger.warning(
+                                    "Drop rollout group due to empty response: instance_id=%s session_id=%s group_id=%s total_tokens=%d max_length=%s",
+                                    record.get("instance_id"),
+                                    session_id,
+                                    group_id,
+                                    len(token_ids),
+                                    max_length,
+                                )
+                                metrics.record(
+                                    "dropped/empty_response", 1.0, AggType.SUM
+                                )
+                                drop_group = True
+                                break
                             write_debug_to_file(
                                 tokenizer,
                                 rollout_id,
@@ -1320,15 +1397,9 @@ async def generate_rollout_async(
     )
     metrics.push(step=rollout_id)
 
-    # Colocate runs must release inference resources before training. A
-    # batch-scoped non-colocate run also stops here: it deliberately cancels
-    # the slow candidates after the first 32 valid groups seal the batch, then
-    # starts a fresh candidate pool for the next optimizer step.
+    # Colocate runs must release inference resources before training.
     colocate = colocate_enabled(os.environ.get("SLIME_COLOCATE", "false"))
-    batch_scoped = colocate_enabled(
-        os.environ.get("AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH", "false")
-    )
-    if colocate or batch_scoped:
+    if colocate:
         try:
             stop_url = f"{base_url}/stop_rollout"
             resp = requests.post(stop_url, timeout=_stop_rollout_http_timeout_s())
@@ -1414,19 +1485,18 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
 
     if START_ROLLOUT:
         metadata = data_buffer.get_metadata()
-        start_inform = start_rollout(args.rollout_buffer_url, args, metadata)
+        start_inform = start_rollout(
+            args.rollout_buffer_url, args, metadata, rollout_id
+        )
         print(f"start rollout with payload: {start_inform}")
         print(f"start rollout id: {rollout_id}")
         START_ROLLOUT = False
     elif restart_launcher_each_step(
         evaluation=evaluation,
         colocate=colocate_enabled(os.environ.get("SLIME_COLOCATE", "false")),
-        batch_scoped=colocate_enabled(
-            os.environ.get("AIEVOBOX_ROLLOUT_STOP_AFTER_BATCH", "false")
-        ),
     ):
-        # Colocate and batch-scoped rollout both release their launcher after
-        # sealing a batch, so the next optimizer step needs a fresh producer.
+        # Colocate rollout releases its launcher after each batch, so the next
+        # optimizer step needs a fresh producer.
         try:
             requests.post(
                 f"{args.rollout_buffer_url}/stop_rollout",
@@ -1440,7 +1510,9 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
                 f"[generate_rollout] stop_rollout before restart failed: {e}"
             )
         metadata = data_buffer.get_metadata()
-        start_inform = start_rollout(args.rollout_buffer_url, args, metadata)
+        start_inform = start_rollout(
+            args.rollout_buffer_url, args, metadata, rollout_id
+        )
         print(f"restart rollout for rollout_id={rollout_id}: {start_inform}")
 
     rollout_start = _timing_now()

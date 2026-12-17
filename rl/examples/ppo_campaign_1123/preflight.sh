@@ -4,6 +4,7 @@ set -euo pipefail
 PPO_PREFLIGHT_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 ENV_FILE="${1:?usage: preflight.sh ENV_FILE [--check-opponent]}"
 CHECK_OPPONENT="${2:-}"
+DEFER_CRITIC_CHECK="${2:-}"
 if [[ ! -f "${ENV_FILE}" ]]; then
   echo "Missing environment file: ${ENV_FILE}" >&2
   exit 1
@@ -17,7 +18,24 @@ fail() {
 }
 
 [[ "${ADVANTAGE_ESTIMATOR}" == ppo ]] || fail "advantage estimator is not PPO"
-[[ "${USE_KL_LOSS}" == false && "${KL_COEF}" == 0.0 ]] || fail "KL must be disabled"
+[[ "${USE_KL_LOSS}" == false ]] || fail "KL loss must be disabled"
+python3 - "${KL_COEF}" "${KL_LOSS_COEF}" <<'PY' || fail "KL must use a non-negative reward coefficient and zero loss coefficient"
+import math
+import sys
+
+reward_coef, loss_coef = map(float, sys.argv[1:])
+if not math.isfinite(reward_coef) or reward_coef < 0:
+    raise SystemExit(1)
+if not math.isfinite(loss_coef) or loss_coef != 0:
+    raise SystemExit(1)
+PY
+if python3 - "${KL_COEF}" <<'PY'
+import sys
+raise SystemExit(0 if float(sys.argv[1]) > 0 else 1)
+PY
+then
+  [[ -n "${REF_LOAD_DIR:-}" ]] || fail "reward KL requires a reference checkpoint"
+fi
 [[ -n "${PPO_CRITIC_LOAD_DIR}" && -n "${PPO_CRITIC_SAVE_DIR}" ]] || fail "critic paths are missing"
 [[ "${PPO_CRITIC_LOAD_DIR}" != "${PPO_CRITIC_SAVE_DIR}" ]] || fail "critic load/save paths must differ"
 [[ "${LLM_TOP_P}" == 1.0 && "${SLIME_ROLLOUT_TOP_P}" == 1.0 ]] || \
@@ -114,12 +132,16 @@ if [[ -n "${PPO_GPU_NODE_COUNT:-}" || -n "${PPO_GPUS_PER_NODE:-}" ]]; then
 fi
 
 [[ -d "${LOAD_DIR}" ]] || fail "actor load directory does not exist: ${LOAD_DIR}"
-[[ -d "${PPO_CRITIC_LOAD_DIR}" ]] || fail "critic load directory does not exist: ${PPO_CRITIC_LOAD_DIR}"
+if [[ "${DEFER_CRITIC_CHECK}" != --defer-critic-check ]]; then
+  [[ -d "${PPO_CRITIC_LOAD_DIR}" ]] || fail "critic load directory does not exist: ${PPO_CRITIC_LOAD_DIR}"
+fi
 if [[ "${MEGATRON_TO_HF_MODE}" != bridge ]]; then
   [[ -f "${LOAD_DIR}/latest_checkpointed_iteration.txt" ]] || \
     fail "actor load directory is not a Megatron checkpoint: ${LOAD_DIR}"
-  [[ -f "${PPO_CRITIC_LOAD_DIR}/latest_checkpointed_iteration.txt" ]] || \
-    fail "critic load directory is not a Megatron checkpoint: ${PPO_CRITIC_LOAD_DIR}"
+  if [[ "${DEFER_CRITIC_CHECK}" != --defer-critic-check ]]; then
+    [[ -f "${PPO_CRITIC_LOAD_DIR}/latest_checkpointed_iteration.txt" ]] || \
+      fail "critic load directory is not a Megatron checkpoint: ${PPO_CRITIC_LOAD_DIR}"
+  fi
 fi
 
 if [[ "${CHECK_OPPONENT}" == --check-opponent ]]; then

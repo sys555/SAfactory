@@ -1,0 +1,49 @@
+campaign: ppo-2026-11-23
+stages:
+  - dates: "2026-11-23"
+    workload: mimo-coding-agent
+    model: Qwen3.8-27B
+    env: env.coding_agent_27b_96gpu.sh
+    actor_gpus: 32
+    critic_gpus: 16
+    actor_critic_gpus: 48
+    physical_training_gpus: 32
+    rollout_gpus: 64
+    frozen_opponent_gpus: 0
+    total_gpus: 96
+    mode: bootstrap
+  - dates: "2026-11-24..2026-11-27"
+    workload: mimo-coding-agent
+    model: Qwen3.8-27B
+    env: env.coding_agent_27b_96gpu.sh
+    actor_gpus: 32
+    critic_gpus: 16
+    actor_critic_gpus: 48
+    physical_training_gpus: 32
+    rollout_gpus: 64
+    frozen_opponent_gpus: 0
+    total_gpus: 96
+    mode: resume-actor-and-critic
+  - dates: "2026-11-24..2026-11-27"
+    workload: cyberarena-octagon-alternating-self-play
+    model: Qwen3.5-9B
+    env: env.cyber_9b_32gpu.sh
+    actor_gpus: 8
+    critic_gpus: 8
+    actor_critic_gpus: 16
+    rollout_gpus: 8
+    frozen_opponent_gpus: 8
+    total_gpus: 32
+    mode: alternate-a-b-with-frozen-opponent
+  - dates: "2026-11-28..2026-11-29"
+    workload: cyberarena-octagon-alternating-self-play
+    model: Qwen3.8-27B
+    env: env.cyber_27b_80gpu.sh
+    actor_gpus: 32
+    critic_gpus: 8
+    actor_critic_gpus: 40
+    rollout_gpus: 32
+    frozen_opponent_gpus: 8
+    total_gpus: 80
+    mode: alternate-a-b-with-frozen-opponent
+

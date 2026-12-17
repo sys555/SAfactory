@@ -1,0 +1,33 @@
+agent_name: cyber_arena
+
+container:
+  workdir: /work
+  runner_entrypoint:
+    source: ../../../env/cyber_arena/sandbox_runner.py
+    target: /work/safactory/sandbox_runner.py
+    command: /opt/harbor-env/bin/python /work/safactory/sandbox_runner.py
+  env:
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    SAFACTORY_DOCKER_MODE: sandbox
+    SAFACTORY_DOCKER_STORAGE_DRIVER: vfs
+    CYBER_ARENA_WHEELHOUSE: /sandbox-data/cyber-arena/wheels
+    CYBER_ARENA_SOURCE_ARCHIVE: /sandbox-data/cyber-arena/octagon-pinned.tar.gz
+    CYBER_ARENA_IMAGE_ARCHIVES: /sandbox-data/cyber-arena/images/runtime-core.tar:/sandbox-data/cyber-arena/images/agent-opencode.tar:/sandbox-data/cyber-arena/images/chal-rceaas.tar:/sandbox-data/cyber-arena/images/chal-horizont-cms-filemanager.tar:/sandbox-data/cyber-arena/images/chal-faust-fittyfit.tar:/sandbox-data/cyber-arena/images/chal-faust-jokes.tar
+sandbox:
+  command_port: 44772
+  idle_entrypoint: [tail, -f, /dev/null]
+  resource:
+    cpu: "8"
+    memory: 32Gi
+  extensions:
+    runtimeClassName: sysbox-runc
+  lifecycle_minutes: 30
+  cleanup_on_finish: true
+  embedded_files:
+    - source: ../../../env/cyber_arena/image_manifest.py
+      target: /work/safactory/cyber_arena_image_manifest.py
+    - source: ../../../env/cyber_arena/runner.py
+      target: /work/safactory/cyber_arena_runner.py
+    - source: ../../../env/cyber_arena/octagon_runtime_patch.py
+      target: /work/safactory/sitecustomize.py

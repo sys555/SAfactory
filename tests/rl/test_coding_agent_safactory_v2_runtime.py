@@ -5,7 +5,10 @@ from pathlib import Path
 import pytest
 import yaml
 
-from manager.simulation_config import load_agent_start_config, load_sandbox_global_config
+from manager.manager import AgentPoolManager, derive_sandbox_startup_concurrency
+from manager.simulation_config import (
+    _normalize_sandbox_config, load_agent_start_config, load_sandbox_global_config,
+)
 from rl.examples.coding_agent.prepare_safactory_v2_runtime import (
     render_agent_start,
     render_config,
@@ -128,6 +131,62 @@ def test_global_sandbox_config_is_valid_with_credentials(
     assert sandbox["lifecycle_minutes"] == 80
     assert sandbox["startup_concurrency"] == 8
     assert sandbox["volumes"][0]["mountPath"] == "/sandbox-data"
+
+
+@pytest.mark.parametrize(
+    ("pool_size", "expected"),
+    [(0, 8), (1, 8), (4, 8), (5, 8), (108, 8), (318, 8)],
+)
+def test_sandbox_startup_concurrency_is_fixed_at_eight(
+    pool_size: int, expected: int
+) -> None:
+    assert derive_sandbox_startup_concurrency(pool_size) == expected
+
+
+@pytest.mark.parametrize("configured", [1, 8, 56, 108])
+def test_sandbox_manager_honors_startup_concurrency(configured: int) -> None:
+    manager = AgentPoolManager(
+        {
+            "mode": "sandbox",
+            "pool_size": 108,
+            "cluster": {"sandbox": {"startup_concurrency": configured}},
+        },
+        data_manager=object(),
+    )
+
+    assert manager._allocator.startup_concurrency == configured
+    assert manager._startup_concurrency == configured
+    assert manager._pool._fill_sem._value == configured
+
+
+def test_sandbox_normalization_honors_global_and_agent_startup_overrides() -> None:
+    assert _normalize_sandbox_config({})["startup_concurrency"] == 8
+    assert _normalize_sandbox_config({"startup_concurrency": 1})["startup_concurrency"] == 1
+    config = _normalize_sandbox_config(
+        {"startup_concurrency": 108},
+        agent_overrides={"startup_concurrency": 1},
+    )
+    assert config["startup_concurrency"] == 1
+
+
+def test_render_config_defaults_to_eight_and_accepts_positive_override(tmp_path: Path) -> None:
+    template = tmp_path / "legacy.yaml"
+    template.write_text("sandbox:\n  startup_concurrency: 108\n", encoding="utf-8")
+    output = render_config(
+        template=template, gateway_base_url="http://gateway.example/v1/sessions",
+        output_dir=tmp_path / "runtime",
+    )
+    assert yaml.safe_load(output.read_text())["sandbox"]["startup_concurrency"] == 8
+    overridden = render_config(
+        template=template, gateway_base_url="http://gateway.example/v1/sessions",
+        output_dir=tmp_path / "serial", startup_concurrency=1,
+    )
+    assert yaml.safe_load(overridden.read_text())["sandbox"]["startup_concurrency"] == 1
+    with pytest.raises(ValueError, match="must be positive"):
+        render_config(
+            template=template, gateway_base_url="http://gateway.example/v1/sessions",
+            output_dir=tmp_path / "invalid", startup_concurrency=0,
+        )
 
 
 def test_environment_uses_v2_buffer_runtime_not_direct_slime_adapter() -> None:

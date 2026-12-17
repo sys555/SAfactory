@@ -36,7 +36,7 @@ if [[ ! -f "${ACTOR_MODEL_ONLY}/qg8_conversion.json" ]]; then
   python3 "${ROOT}/rl/convert_patcheval_critic_qg8.py" \
     --model-role actor \
     --source "${ACTOR_SOURCE}" \
-    --output "${ACTOR_MODEL_ONLY}"
+    --output "${ACTOR_MODEL_ONLY}" --reference "${ACTOR_SOURCE}"
 else
   echo "actor model-only qgroups=8 checkpoint already complete: ${ACTOR_MODEL_ONLY}"
 fi

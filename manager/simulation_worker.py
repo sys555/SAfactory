@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 import os
 import time
 from collections import deque
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import httpx
 
@@ -56,6 +57,10 @@ from .types import (
 )
 
 log = logging.getLogger("manager.simulation_worker")
+
+
+def _uses_native_runner_reward(lease: SimulationAgentLease) -> bool:
+    return str(lease.env_params.get("reward_source") or "").strip().lower() == "runner"
 
 
 def _iso_to_epoch(s: str | None) -> float | None:
@@ -221,6 +226,37 @@ class _GroupFillGate:
             return self._counts.get(group_id, 0)
 
 
+class _EpisodeStartWaveGate:
+    """Rate-limit expensive episode starts without reducing steady concurrency."""
+
+    def __init__(self, wave_size: int, interval_s: float) -> None:
+        self.wave_size = max(0, int(wave_size or 0))
+        self.interval_s = max(0.0, float(interval_s or 0.0))
+        self._window_started = time.monotonic()
+        self._started_in_window = 0
+        self._lock = asyncio.Lock()
+
+    def enabled(self) -> bool:
+        return self.wave_size > 0 and self.interval_s > 0
+
+    async def wait(self) -> None:
+        if not self.enabled():
+            return
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                window_end = self._window_started + self.interval_s
+                if now >= window_end:
+                    self._window_started = now
+                    self._started_in_window = 0
+                    window_end = now + self.interval_s
+                if self._started_in_window < self.wave_size:
+                    self._started_in_window += 1
+                    return
+                delay = max(0.0, window_end - now)
+            await asyncio.sleep(delay)
+
+
 class SimulationWorkerGroup:
     def __init__(
         self,
@@ -251,13 +287,20 @@ class SimulationWorkerGroup:
         self._active_episodes = 0
         self._active_lock = asyncio.Lock()
         self._group_fill = _GroupFillGate(int(getattr(cfg, "rl_group_size", 0) or 0))
+        self._episode_start_gate = _EpisodeStartWaveGate(
+            int(getattr(cfg, "episode_start_wave_size", 0) or 0),
+            float(getattr(cfg, "episode_start_wave_interval_s", 0.0) or 0.0),
+        )
 
     async def run_all(self) -> SimulationRunSummary:
         log.info(
-            "simulation workers starting: warm_pool_size=%d workers=%d group_fill_target=%d",
+            "simulation workers starting: warm_pool_size=%d workers=%d "
+            "group_fill_target=%d episode_start_wave=%d/%ss",
             self.lease_pool.pool_size,
             self.worker_count,
             self._group_fill.target,
+            self._episode_start_gate.wave_size,
+            self._episode_start_gate.interval_s,
         )
         worker_tasks = [
             asyncio.create_task(
@@ -398,6 +441,8 @@ class SimulationWorkerGroup:
                 ) and await self._group_fill.is_full(lease.group_id):
                     await self._skip_filled_group(lease, worker_id, trace)
                     continue
+                with trace.span("episode_start_wave_gate"):
+                    await self._episode_start_gate.wait()
                 async with self._active_lock:
                     self._active_episodes += 1
                 counted_active = True
@@ -436,6 +481,7 @@ class SimulationWorkerGroup:
                     rollout_reward=result.total_reward,
                     rollout_truncated=result.truncated,
                 )
+                rollout_reward = result.total_reward
                 result.total_reward = None
                 completion_mode = self._gateway_completion_mode(result)
                 trace.update_context(gateway_completion_mode=completion_mode)
@@ -481,6 +527,89 @@ class SimulationWorkerGroup:
                             lease.group_id,
                         )
                     release_reusable = False
+                elif _uses_native_runner_reward(lease):
+                    if result.status != "succeeded":
+                        result.error_text = (
+                            result.error_text
+                            or "Sandbox runner did not complete successfully"
+                        )
+                        release_reusable = False
+                    elif isinstance(rollout_reward, bool) or not isinstance(
+                        rollout_reward, (int, float)
+                    ) or not math.isfinite(float(rollout_reward)):
+                        result.status = "failed"
+                        result.error_text = "Sandbox runner did not produce a numeric reward"
+                        release_reusable = False
+                    else:
+                        native_reward = float(rollout_reward)
+                        if self.reward_committer is None:
+                            raise RuntimeError(
+                                "reward committer is required for native runner rewards"
+                            )
+                        model_rewards = metrics.get("model_rewards")
+                        if model_rewards is not None:
+                            if not isinstance(model_rewards, dict) or len(model_rewards) != 2:
+                                raise RuntimeError(
+                                    "dual-policy runner reward requires exactly two model rewards"
+                                )
+                            normalized_model_rewards: dict[str, float] = {}
+                            for model_name, model_reward in model_rewards.items():
+                                if not isinstance(model_name, str) or not model_name:
+                                    raise RuntimeError(
+                                        "dual-policy model reward has an invalid model name"
+                                    )
+                                if (
+                                    isinstance(model_reward, bool)
+                                    or not isinstance(model_reward, (int, float))
+                                    or not math.isfinite(float(model_reward))
+                                ):
+                                    raise RuntimeError(
+                                        f"dual-policy reward for {model_name!r} is not numeric"
+                                    )
+                                normalized_model_rewards[model_name] = float(model_reward)
+                            learner_model = self.reward_committer.llm_model
+                            if learner_model not in normalized_model_rewards:
+                                raise RuntimeError(
+                                    "dual-policy rewards do not contain the configured learner model"
+                                )
+                            if not math.isclose(
+                                native_reward,
+                                normalized_model_rewards[learner_model],
+                                rel_tol=0.0,
+                                abs_tol=1e-12,
+                            ):
+                                raise RuntimeError(
+                                    "runner total_reward does not match the learner model reward"
+                                )
+                        with trace.span("reward_commit_runner"):
+                            rewards_to_commit = (
+                                normalized_model_rewards
+                                if model_rewards is not None
+                                else {self.reward_committer.llm_model: native_reward}
+                            )
+                            for model_name, model_reward in rewards_to_commit.items():
+                                await self.reward_committer.commit(
+                                    session_id=result.session_id,
+                                    llm_model=(model_name if model_rewards is not None else None),
+                                    eval_result=EvalResult(
+                                        session_id=result.session_id,
+                                        status=EvalStatus.SUCCEEDED.value,
+                                        normalized_score_10=model_reward,
+                                        raw_score=model_reward,
+                                        reason="Sandbox runner verifier reward",
+                                        artifacts={"metrics": dict(result.metrics or {})},
+                                        eval_id="sandbox_runner",
+                                        method="runner",
+                                    ),
+                                )
+                        result.total_reward = native_reward
+                        with trace.span("mark_environment_finished"):
+                            await self._mark_environment_finished_and_clean_gateway(
+                                lease.agent_id,
+                                result.session_id,
+                                lease.group_id,
+                            )
+                        release_reusable = None
                 elif (
                     self.evaluation_service is not None
                     and self.reward_committer is not None

@@ -1,0 +1,14 @@
+environments:
+  - env_name: cyber_arena
+    env_image: registry.h.pjlab.org.cn/ailab-evobox-evobox_cpu/benches:safactory-harbor-runtime-v0.23.0
+    env_num: 1
+    dataset: ./cyber_arena_rl_tasks.jsonl
+    dataset_load_mode: eager
+    env_params:
+      task_family: cyber_arena
+      reward_source: runner
+      dual_policy: true
+      model_limits:
+        context: 65536
+        output: 8192
+

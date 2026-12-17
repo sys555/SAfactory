@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -55,6 +56,7 @@ class MessageNode:
     delta_images: List[Any] = field(default_factory=list)
     delta_image_data: List[str] = field(default_factory=list)
     delta_mm_train_inputs: Optional[Dict[str, Any]] = None
+    tools_signature: Optional[str] = None
 
 
 @dataclass
@@ -332,6 +334,7 @@ class TrajectoryMaskBuilder:
         self,
         session_id: str,
         messages: List[Dict[str, Any]],
+        tools_signature: Optional[str] = None,
     ) -> Tuple[
         MessageNode,
         int,
@@ -360,6 +363,8 @@ class TrajectoryMaskBuilder:
             child = None
             for candidate in reversed(node.children):
                 if candidate.raw_message is None:
+                    continue
+                if matched == 0 and tools_signature is not None and candidate.tools_signature != tools_signature:
                     continue
                 if self._message_matches(candidate.raw_message, message):
                     child = candidate
@@ -433,6 +438,9 @@ class TrajectoryMaskBuilder:
             delta_images=new_images,
             delta_image_data=new_image_data,
             delta_mm_train_inputs=delta_mm_train_inputs,
+            tools_signature=(json.dumps(tools or [], sort_keys=True)
+                             if not model_input_messages and self.adapter.needs_tools_on_first_system_only()
+                             else None),
         )
         parent.children.append(node)
         return (
@@ -488,13 +496,16 @@ class TrajectoryMaskBuilder:
         node, matched, model_input_messages, messages_str, tokens, _response_mask, images, image_data, _mm_train_inputs = self._match_prefix(
             session_id,
             messages,
+            tools_signature=(json.dumps(tools or [], sort_keys=True)
+                             if self.adapter.needs_tools_on_first_system_only() else None),
         )
         # Some models (e.g. Qwen) inject a `<tools>...</tools>` system block
         # only into the FIRST system message of the rendered prompt. To get it
         # into the recorded input_ids (so the training mask aligns with what
         # sglang actually rendered), render the session's first system message
-        # standalone WITH tools; every other message uses the normal delta.
-        first_tools = tools if (matched == 0 and not node.children and self.adapter.needs_tools_on_first_system_only()) else None
+        # standalone WITH tools on every new branch, even if another branch
+        # (e.g. an auxiliary title request) already exists in this session.
+        first_tools = tools if (matched == 0 and self.adapter.needs_tools_on_first_system_only()) else None
         for idx, message in enumerate(messages[matched:]):
             msg_tools = first_tools if (idx == 0 and first_tools is not None and message.get("role") == "system") else None
             node, model_input_messages, messages_str, tokens, images, image_data = self._add_prompt_message(
@@ -558,6 +569,34 @@ class TrajectoryMaskBuilder:
             session_id,
             messages,
         )
+
+        # Retry logic for dual-actor PPO: wait for async DB write to complete
+        # Cyber Arena runner.py waits 60s, but we add extra retries for safety
+        if matched == len(messages) - 1:
+            retry_delays = [5.0, 10.0, 15.0, 20.0, 30.0]  # Total: 80 seconds
+            for i, delay in enumerate(retry_delays, 1):
+                logger.info(
+                    "get_training_info: matched=%s, expected=%s, retry %d/%d after %.1fs",
+                    matched,
+                    len(messages),
+                    i,
+                    len(retry_delays),
+                    delay,
+                )
+                time.sleep(delay)
+                node, matched, _model_input_messages, messages_str, tokens, response_mask, images, image_data, mm_train_inputs = self._match_prefix(
+                    session_id,
+                    messages,
+                )
+                if matched == len(messages):
+                    logger.info(
+                        "get_training_info: retry %d succeeded for session=%s, matched=%s",
+                        i,
+                        session_id,
+                        matched,
+                    )
+                    break
+
         if matched != len(messages) or node.raw_message is None:
             logger.warning(
                 "get_training_info failed: session=%s, has_data=%s, matched=%s, expected=%s",

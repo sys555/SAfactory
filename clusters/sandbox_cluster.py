@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -171,7 +170,10 @@ class SandboxClusterBackend(ClusterBackend):
         self._sandbox_cfg = dict(self._cluster_cfg.get("sandbox", {}) or {})
         self._env_types = dict(self._cluster_cfg.get("env_types", {}) or {})
         self._resolved_configs: Dict[str, Dict[str, Any]] = {}
-        self.startup_concurrency = max(1, int(self._sandbox_cfg.get("startup_concurrency", 8) or 8))
+        self.startup_concurrency = max(
+            1, int(self._sandbox_cfg.get("startup_concurrency", 8) or 8)
+        )
+        self._sandbox_cfg["startup_concurrency"] = self.startup_concurrency
         self._instances: Dict[str, Any] = {}
         self._connection: Any | None = None
         self._service: Any | None = None
@@ -527,38 +529,15 @@ class SandboxClusterBackend(ClusterBackend):
         # requires the execd port to be declared independently of the image.
         headers = {"OPEN-SANDBOX-API-KEY": str(cfg.get("api_key") or "")}
         cancelled = cfg.get("_cancelled_create")
-        max_attempts = max(1, int(cfg.get("create_max_attempts", 6) or 6))
-        backoff_s = max(0.0, float(cfg.get("create_retry_backoff_s", 2.0) or 0.0))
         with httpx.Client(timeout=float(cfg.get("request_timeout_s", 60.0) or 60.0)) as client:
-            for attempt in range(1, max_attempts + 1):
-                if cancelled is not None and cancelled.is_set():
-                    raise RuntimeError("Sandbox creation cancelled before POST")
-                response = client.post(
-                    f"{cfg['protocol']}://{cfg['domain']}/v1/sandboxes",
-                    headers=headers,
-                    json=payload,
-                )
-                if response.status_code != 429 or attempt == max_attempts:
-                    response.raise_for_status()
-                    break
-
-                retry_after = response.headers.get("Retry-After", "").strip()
-                try:
-                    delay_s = max(0.0, float(retry_after))
-                except ValueError:
-                    delay_s = min(30.0, backoff_s * (2 ** (attempt - 1)))
-                delay_s *= random.uniform(0.8, 1.2)
-                log.warning(
-                    "Sandbox create rate-limited; retrying attempt=%d/%d delay_s=%.2f",
-                    attempt + 1,
-                    max_attempts,
-                    delay_s,
-                )
-                if cancelled is not None:
-                    if cancelled.wait(delay_s):
-                        raise RuntimeError("Sandbox creation cancelled during retry backoff")
-                else:
-                    time.sleep(delay_s)
+            if cancelled is not None and cancelled.is_set():
+                raise RuntimeError("Sandbox creation cancelled before POST")
+            response = client.post(
+                f"{cfg['protocol']}://{cfg['domain']}/v1/sandboxes",
+                headers=headers,
+                json=payload,
+            )
+            response.raise_for_status()
             created = response.json()
             # The thread can outlive the caller's recovery deadline. It retains
             # responsibility for deleting a late instance using its own client.
@@ -617,6 +596,8 @@ class SandboxClusterBackend(ClusterBackend):
             raise RuntimeError("Sandbox manager is not initialized")
         deadline = time.monotonic() + max(0.001, float(timeout_s))
         last_info: Any = None
+        last_status: tuple[str, str, str] | None = None
+        next_status_log_at = 0.0
         while time.monotonic() < deadline:
             last_info = await asyncio.wait_for(
                 asyncio.to_thread(manager.get_sandbox_info, sandbox_id),
@@ -624,19 +605,34 @@ class SandboxClusterBackend(ClusterBackend):
             )
             status = getattr(last_info, "status", None)
             state = str(getattr(status, "state", "") or "").rsplit(".", 1)[-1].lower()
+            reason = str(getattr(status, "reason", "") or "")
+            message = str(getattr(status, "message", "") or "")
+            status_snapshot = (state, reason, message)
+            now = time.monotonic()
+            if status_snapshot != last_status or now >= next_status_log_at:
+                log.info(
+                    "Sandbox status: id=%s state=%s reason=%r message=%r",
+                    sandbox_id,
+                    state or "unknown",
+                    reason,
+                    message[:2000],
+                )
+                last_status = status_snapshot
+                next_status_log_at = now + 60.0
             if state == "running":
-                return {"id": sandbox_id, "state": state, "reason": getattr(status, "reason", "")}
+                return {"id": sandbox_id, "state": state, "reason": reason, "message": message}
             if state in {"failed", "stopped", "terminated"}:
                 raise RuntimeError(
                     f"Sandbox {sandbox_id} entered terminal state: "
-                    f"state={state} reason={getattr(status, 'reason', '')!r} "
-                    f"message={getattr(status, 'message', '')!r}"
+                    f"state={state} reason={reason!r} message={message!r}"
                 )
             await asyncio.sleep(min(max(0.1, float(poll_interval_s)), max(0.0, deadline - time.monotonic())))
         status = getattr(last_info, "status", None)
         raise TimeoutError(
             f"Sandbox {sandbox_id} did not become running within {float(timeout_s):.1f}s; "
-            f"state={getattr(status, 'state', None)!r} reason={getattr(status, 'reason', None)!r}"
+            f"state={getattr(status, 'state', None)!r} "
+            f"reason={getattr(status, 'reason', None)!r} "
+            f"message={getattr(status, 'message', None)!r}"
         )
 
     async def _connect_sandbox(
@@ -695,14 +691,19 @@ class SandboxClusterBackend(ClusterBackend):
             return sandbox
         health = factory.create_health_service(endpoint)
         timeout_s = float(cfg.get("request_timeout_s", 60.0) or 60.0)
+        probe_timeout_s = max(
+            0.1,
+            min(timeout_s, float(cfg.get("health_probe_timeout_s", 5.0) or 5.0)),
+        )
         deadline = time.monotonic() + timeout_s
         last_error: Exception | None = None
         try:
             while time.monotonic() < deadline:
                 try:
+                    remaining_s = max(0.001, deadline - time.monotonic())
                     if await asyncio.wait_for(
                         health.ping(sandbox_id),
-                        timeout=max(0.001, deadline - time.monotonic()),
+                        timeout=min(probe_timeout_s, remaining_s),
                     ):
                         return sandbox
                 except Exception as exc:
@@ -767,9 +768,35 @@ class SandboxClusterBackend(ClusterBackend):
                 f"Sandbox {sandbox.id} bootstrap failed; verify readOnly=false and AFS permissions "
                 f"for configured directories {', '.join(shared_dirs)}: {output.stderr or output.stdout}"
             )
+        upload_attempts = max(1, int(cfg.get("embedded_file_max_attempts", 3) or 3))
+        upload_backoff_s = max(
+            0.0, float(cfg.get("embedded_file_retry_backoff_s", 0.5) or 0.0)
+        )
         for source, target in embedded_files:
             mode = 755 if source.stat().st_mode & 0o111 else 644
-            await sandbox.files.write_file(target, source.read_bytes(), mode=mode)
+            data = source.read_bytes()
+            for attempt in range(1, upload_attempts + 1):
+                try:
+                    await sandbox.files.write_file(target, data, mode=mode)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if attempt >= upload_attempts:
+                        raise
+                    delay_s = upload_backoff_s * (2 ** (attempt - 1))
+                    log.warning(
+                        "Sandbox embedded file upload failed; retrying: "
+                        "id=%s target=%s attempt=%d/%d delay_s=%.1f",
+                        sandbox.id,
+                        target,
+                        attempt,
+                        upload_attempts,
+                        delay_s,
+                        exc_info=True,
+                    )
+                    if delay_s:
+                        await asyncio.sleep(delay_s)
         log.info("Sandbox ready: id=%s runner=%s results=%s", sandbox.id, runner_path, result_dir)
         return run_command, runner_path
 

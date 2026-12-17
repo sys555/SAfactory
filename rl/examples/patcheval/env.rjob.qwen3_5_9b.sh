@@ -332,3 +332,16 @@ else
   export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
   export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 fi
+
+# =============================================================================
+# 训练时评测配置
+# =============================================================================
+export SAFACTORY_EVAL_INTERVAL=5
+export SAFACTORY_EVAL_KIND=swebench_verified
+export SAFACTORY_EVAL_DATASET="${AIEVOBOX_ROOT}/.codex_eval_20261209_swebench_verified_iter59_c16/data/verified.cached468.parquet"
+export PPO_VALIDATION_CONFIG="${AIEVOBOX_ROOT}/.codex_eval_20261209_swebench_verified_iter59_c16/runtime/agent.yaml"
+export AIEVOBOX_EVAL_AGENT_START_CONFIG="${AIEVOBOX_ROOT}/.codex_eval_20261209_swebench_verified_iter59_c16/runtime/agent-start.yaml"
+export SAFACTORY_EVAL_NUM_TASKS=222
+export AIEVOBOX_EVAL_POOL_SIZE=16
+export AIEVOBOX_EVAL_MAX_STEPS=64
+export AIEVOBOX_EVAL_DB_ROOT="${AIEVOBOX_ROOT}/rl/eval-db"

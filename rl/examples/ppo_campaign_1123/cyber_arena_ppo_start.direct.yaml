@@ -1,0 +1,42 @@
+agent_name: cyber_arena
+
+container:
+  workdir: /work
+  runner_entrypoint:
+    source: ../../../env/cyber_arena/runner.py
+    target: /work/safactory/cyber_arena_runner.py
+    command: /opt/harbor-env/bin/python /work/safactory/cyber_arena_runner.py
+  env:
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    PYTHONPATH: /work/safactory
+    SAFACTORY_DOCKER_MODE: direct
+    SAFACTORY_DOCKER_STORAGE_DRIVER: overlay2
+    SAFACTORY_DOCKER_MAX_CONCURRENT_DOWNLOADS: "3"
+    SAFACTORY_DOCKER_MAX_DOWNLOAD_ATTEMPTS: "10"
+    SAFACTORY_DOCKER_PULL_RETRIES: "10"
+    SAFACTORY_DOCKER_PULL_TIMEOUT_S: "900"
+    SAFACTORY_REGISTRY_HOST_IP: "10.102.254.2"
+    # Cyber Arena Direct mode: use pre-pulled images on host
+    CYBER_ARENA_PULL_POLICY: never
+    # Network access for pulling images and accessing services
+    NO_PROXY: localhost,127.0.0.0/8,10.0.0.0/8,100.96.0.0/12,.pjlab.org.cn,.pjh-service.org.cn
+
+sandbox:
+  command_port: 44772
+  idle_entrypoint: [tail, -f, /dev/null]
+  resource:
+    cpu: "8"
+    memory: 32Gi
+  extensions:
+    runtimeClassName: sysbox-runc
+    fuse: "true"
+  lifecycle_minutes: 30
+  cleanup_on_finish: true
+  embedded_files:
+    - source: ../../../env/cyber_arena/image_manifest.py
+      target: /work/safactory/cyber_arena_image_manifest.py
+    - source: ../../../env/cyber_arena/runner.py
+      target: /work/safactory/cyber_arena_runner.py
+    - source: ../../../env/cyber_arena/octagon_runtime_patch.py
+      target: /work/safactory/sitecustomize.py

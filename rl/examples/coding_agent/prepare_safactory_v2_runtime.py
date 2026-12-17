@@ -34,7 +34,7 @@ def _atomic_write(path: Path, content: str) -> None:
         raise
 
 
-def render_config(*, template: Path, gateway_base_url: str, output_dir: Path) -> Path:
+def render_config(*, template: Path, gateway_base_url: str, output_dir: Path, startup_concurrency: int | None = None) -> Path:
     parsed = urlsplit(gateway_base_url)
     if (
         parsed.scheme not in {"http", "https"}
@@ -52,6 +52,10 @@ def render_config(*, template: Path, gateway_base_url: str, output_dir: Path) ->
     if not isinstance(sandbox, dict):
         raise ValueError("Sandbox template must define sandbox")
     sandbox["gateway_base_url"] = gateway_base_url.rstrip("/")
+    concurrency = 8 if startup_concurrency is None else startup_concurrency
+    if concurrency < 1:
+        raise ValueError("Sandbox startup concurrency must be positive")
+    sandbox["startup_concurrency"] = concurrency
     network = sandbox.setdefault("network", {})
     allowed = network.setdefault("allow", [])
     if parsed.hostname not in allowed:
@@ -124,6 +128,7 @@ def main() -> None:
     parser.add_argument("--template", type=Path, required=True)
     parser.add_argument("--gateway-base-url", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--startup-concurrency", type=int, default=8)
     parser.add_argument("--agent-start-template", type=Path)
     parser.add_argument(
         "--docker-auths",
@@ -149,6 +154,7 @@ def main() -> None:
         template=args.template,
         gateway_base_url=args.gateway_base_url,
         output_dir=args.output_dir,
+        startup_concurrency=args.startup_concurrency,
     )
     print(f"Sandbox config: {output}")
     if args.agent_start_template is not None:
